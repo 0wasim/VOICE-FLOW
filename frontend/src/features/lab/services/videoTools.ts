@@ -1,15 +1,15 @@
 import type { FFmpeg } from '@ffmpeg/ffmpeg';
 
+const FFMPEG_CORE_BASE_URL = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
+
 let ffmpegInstancePromise: Promise<FFmpeg> | null = null;
 
 const createFfmpeg = async (
   onProgress?: (payload: { progressPct: number; message: string }) => void
 ): Promise<FFmpeg> => {
-  const [{ FFmpeg }, { fetchFile }, coreUrlModule, wasmUrlModule] = await Promise.all([
+  const [{ FFmpeg }, { fetchFile, toBlobURL }] = await Promise.all([
     import('@ffmpeg/ffmpeg'),
     import('@ffmpeg/util'),
-    import('@ffmpeg/core?url'),
-    import('@ffmpeg/core/wasm?url'),
   ]);
 
   const ffmpeg = new FFmpeg();
@@ -20,8 +20,8 @@ const createFfmpeg = async (
     });
   });
   await ffmpeg.load({
-    coreURL: String(coreUrlModule.default || coreUrlModule),
-    wasmURL: String(wasmUrlModule.default || wasmUrlModule),
+    coreURL: await toBlobURL(`${FFMPEG_CORE_BASE_URL}/ffmpeg-core.js`, 'text/javascript'),
+    wasmURL: await toBlobURL(`${FFMPEG_CORE_BASE_URL}/ffmpeg-core.wasm`, 'application/wasm'),
   });
 
   // Warm the filesystem once so later calls are faster.
