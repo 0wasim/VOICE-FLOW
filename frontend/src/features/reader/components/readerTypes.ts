@@ -6,6 +6,7 @@ export type ReaderAutoAdvanceProfile = 'off' | 'audio_sync' | 'slow' | 'medium' 
 export type ReaderAudioEngine = 'tts_hd' | 'native_audio_dialog';
 export type UploadContentType = 'auto' | 'book' | 'comic';
 export type ReaderPanelSection = 'library' | 'tools' | 'audit';
+export type ReaderUtilityPanel = 'import' | 'settings' | 'translator' | 'detected' | 'cast';
 
 export interface PlaylistItem {
   key: string;

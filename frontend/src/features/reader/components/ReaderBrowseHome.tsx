@@ -1,31 +1,28 @@
 import React, { useMemo } from 'react';
-import { LayoutGrid, List, Search, Sparkles } from 'lucide-react';
+import { Compass, Import, PlayCircle, Search, Sparkles } from 'lucide-react';
 import type { ReaderCatalogItem, ReaderLibrary, ReaderSession } from '../../../../types';
-import type { ReaderPrimaryAction, ReaderSurfaceFilter } from '../model/library';
-import type { ReaderViewMode } from './readerTypes';
+import type { ReaderSurfaceFilter } from '../model/library';
 
 interface ReaderBrowseHomeProps {
   library: ReaderLibrary | null;
   filteredItems: ReaderCatalogItem[];
   selectedItem: ReaderCatalogItem | null;
+  selectedItemId: string;
   resumeSession: ReaderSession | null;
   resumeItem: ReaderCatalogItem | null;
   surface: ReaderSurfaceFilter;
   regionId: string;
   searchQuery: string;
   resultsCountLabel: string;
-  viewMode: ReaderViewMode;
   isLoading: boolean;
-  currentPrimaryAction: ReaderPrimaryAction | null;
   onSelectSurface: (surface: ReaderSurfaceFilter) => void;
   onSelectRegion: (regionId: string) => void;
   onSetSearchQuery: (value: string) => void;
   onSelectItem: (itemId: string) => void;
-  onPrimaryAction: () => void;
+  onOpenItem: (itemId: string) => void;
   onResumeSession: () => void;
-  onOpenTools: () => void;
-  onOpenAudit: () => void;
-  onSetViewMode: (mode: ReaderViewMode) => void;
+  onOpenImport: () => void;
+  onOpenSettings: () => void;
   resolveMediaUrl: (url: string | undefined) => string;
   formatCompactStat: (item: ReaderCatalogItem | null) => string;
   formatProgressLabel: (item: ReaderCatalogItem | null) => string;
@@ -38,240 +35,267 @@ const SURFACE_OPTIONS: Array<{ id: ReaderSurfaceFilter; label: string }> = [
   { id: 'uploads', label: 'imports' },
 ];
 
-const splitPreviewLines = (value: string): string[] =>
-  String(value || '')
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .slice(0, 9);
+const buildShelf = (source: ReaderCatalogItem[], surface: ReaderSurfaceFilter): ReaderCatalogItem[] =>
+  source.filter((item) => {
+    if (surface === 'all') return true;
+    if (surface === 'uploads') return item.surface === 'uploads';
+    return item.surface === surface;
+  });
 
-const resolveCoverUrl = (item: ReaderCatalogItem | null, resolveMediaUrl: (url: string | undefined) => string): string =>
-  item ? resolveMediaUrl(item.coverUrl) : '';
+const renderCardCover = (item: ReaderCatalogItem, resolveMediaUrl: (url: string | undefined) => string): React.ReactNode => {
+  const coverUrl = resolveMediaUrl(item.coverUrl);
+  if (coverUrl) {
+    return <img src={coverUrl} alt={item.title} className="vf-reader-home__card-cover-image" />;
+  }
+  return (
+    <div className="vf-reader-home__card-cover-fallback">
+      <span>{item.title}</span>
+    </div>
+  );
+};
+
+const ShelfSection: React.FC<{
+  title: string;
+  eyebrow: string;
+  items: ReaderCatalogItem[];
+  selectedItemId: string;
+  onSelectItem: (itemId: string) => void;
+  onOpenItem: (itemId: string) => void;
+  resolveMediaUrl: (url: string | undefined) => string;
+  formatCompactStat: (item: ReaderCatalogItem | null) => string;
+  formatProgressLabel: (item: ReaderCatalogItem | null) => string;
+}> = ({
+  title,
+  eyebrow,
+  items,
+  selectedItemId,
+  onSelectItem,
+  onOpenItem,
+  resolveMediaUrl,
+  formatCompactStat,
+  formatProgressLabel,
+}) => (
+  <section className="vf-reader-home__shelf">
+    <div className="vf-reader-home__shelf-head">
+      <div>
+        <span>{eyebrow}</span>
+        <h3>{title}</h3>
+      </div>
+      <div className="vf-reader-home__shelf-count">{items.length} titles</div>
+    </div>
+    {items.length === 0 ? (
+      <div className="vf-reader-home__empty-card">No surfaced titles yet for this section.</div>
+    ) : (
+      <div className="vf-reader-home__card-grid">
+        {items.map((item) => (
+          <article
+            key={item.id}
+            className={`vf-reader-home__card ${selectedItemId === item.id ? 'vf-reader-home__card--selected' : ''}`}
+            onMouseEnter={() => onSelectItem(item.id)}
+          >
+            <button type="button" className="vf-reader-home__card-cover" onClick={() => onOpenItem(item.id)}>
+              {renderCardCover(item, resolveMediaUrl)}
+            </button>
+            <div className="vf-reader-home__card-body">
+              <div className="vf-reader-home__card-tags">
+                <span>{item.surface === 'uploads' ? 'import' : 'legal discovery'}</span>
+                <span>{item.provider}</span>
+              </div>
+              <h4>{item.title}</h4>
+              <p>{item.author}</p>
+              <div className="vf-reader-home__card-meta">
+                <span>{formatCompactStat(item)}</span>
+                <span>{formatProgressLabel(item)}</span>
+              </div>
+              <button type="button" className="vf-reader-home__card-action" onClick={() => onOpenItem(item.id)}>
+                Open In {item.contentKind === 'comic' ? 'Manga Player' : 'Book Player'}
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
+    )}
+  </section>
+);
 
 export const ReaderBrowseHome: React.FC<ReaderBrowseHomeProps> = ({
   library,
   filteredItems,
   selectedItem,
+  selectedItemId,
   resumeSession,
   resumeItem,
   surface,
   regionId,
   searchQuery,
   resultsCountLabel,
-  viewMode,
   isLoading,
-  currentPrimaryAction,
   onSelectSurface,
   onSelectRegion,
   onSetSearchQuery,
   onSelectItem,
-  onPrimaryAction,
+  onOpenItem,
   onResumeSession,
-  onOpenTools,
-  onOpenAudit,
-  onSetViewMode,
+  onOpenImport,
+  onOpenSettings,
   resolveMediaUrl,
   formatCompactStat,
   formatProgressLabel,
 }) => {
-  const trending = library?.shelves.trending || [];
-  const popular = library?.shelves.continueReading || [];
-  const updates = library?.shelves.newArrivals || [];
-  const featured = resumeItem || selectedItem || trending[0] || filteredItems[0] || null;
-  const featuredBook =
-    (featured && featured.contentKind === 'book' ? featured : null) ||
-    filteredItems.find((item) => item.contentKind === 'book') ||
-    library?.items.find((item) => item.contentKind === 'book') ||
-    null;
-  const featuredComic =
-    (featured && featured.contentKind === 'comic' ? featured : null) ||
-    filteredItems.find((item) => item.contentKind === 'comic') ||
-    library?.items.find((item) => item.contentKind === 'comic') ||
-    null;
-
-  const bookPreviewLines = useMemo(() => {
-    if (resumeSession?.contentKind === 'book' && resumeSession.windows.length > 0) {
-      return resumeSession.windows
-        .map((item) => String(item.displayText || item.translatedText || item.sourceText || item.text || '').trim())
-        .filter(Boolean)
-        .slice(0, 10);
-    }
-    return splitPreviewLines(
-      String(featuredBook?.sampleText || featuredBook?.summary || featuredBook?.excerpt || 'Select a novel or book to preview the reading stage.')
-    );
-  }, [featuredBook?.excerpt, featuredBook?.sampleText, featuredBook?.summary, resumeSession]);
-
-  const comicCover = resolveCoverUrl(featuredComic, resolveMediaUrl);
-  const comicPreview = splitPreviewLines(
-    String(featuredComic?.summary || featuredComic?.excerpt || 'Import manga/comic panels to preview panel-by-panel playback and emotion pacing.')
-  );
-
-  const topTrendingRows = trending.slice(0, 5);
-  const popularRows = popular.slice(0, 5);
-  const updateRows = updates.slice(0, 5);
-  const canResume = Boolean(resumeSession && resumeItem);
+  const continueReading = useMemo(() => buildShelf(library?.shelves.continueReading || [], surface), [library?.shelves.continueReading, surface]);
+  const discoveryRail = useMemo(() => buildShelf(library?.shelves.trending || [], surface), [library?.shelves.trending, surface]);
+  const recentImports = useMemo(() => buildShelf(library?.shelves.recentlyImported || [], surface), [library?.shelves.recentlyImported, surface]);
+  const newArrivals = useMemo(() => buildShelf(library?.shelves.newArrivals || [], surface), [library?.shelves.newArrivals, surface]);
+  const featuredItem = selectedItem || continueReading[0] || recentImports[0] || discoveryRail[0] || newArrivals[0] || null;
+  const selectedSummary = featuredItem?.summary || featuredItem?.excerpt || 'Open a title to jump straight into the correct player.';
+  const latestImport = recentImports[0] || null;
 
   return (
-    <div className="vf-reader__wire-home" data-testid="reader-browse-home">
-      <section className="vf-reader__wire-topbar">
-        <label className="vf-reader__wire-search">
-          <Search size={15} />
-          <input
-            value={searchQuery}
-            onChange={(event) => onSetSearchQuery(event.target.value)}
-            placeholder="search"
-            aria-label="Search reader titles"
-          />
+    <div className="vf-reader-home" data-testid="reader-browse-home">
+      <section className="vf-reader-home__topbar">
+        <label className="vf-reader-home__search">
+          <Search size={16} />
+          <input value={searchQuery} onChange={(event) => onSetSearchQuery(event.target.value)} placeholder="search" aria-label="Search reader titles" />
         </label>
 
-        <div className="vf-reader__wire-surfaces">
-          {SURFACE_OPTIONS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              className={`vf-reader__wire-chip ${surface === option.id ? 'vf-reader__wire-chip--active' : ''}`}
-              onClick={() => onSelectSurface(option.id)}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="vf-reader__wire-filters">
-          <button
-            type="button"
-            className={`vf-reader__wire-filter ${viewMode === 'grid' ? 'vf-reader__wire-filter--active' : ''}`}
-            onClick={() => onSetViewMode('grid')}
-            aria-label="Grid view"
-          >
-            <LayoutGrid size={14} />
-          </button>
-          <button
-            type="button"
-            className={`vf-reader__wire-filter ${viewMode === 'list' ? 'vf-reader__wire-filter--active' : ''}`}
-            onClick={() => onSetViewMode('list')}
-            aria-label="List view"
-          >
-            <List size={14} />
-          </button>
-        </div>
-      </section>
-
-      <section className="vf-reader__wire-grid">
-        <aside className="vf-reader__wire-left">
-          <div className="vf-reader__wire-region-row">
+        <div className="vf-reader-home__regions">
+          <select value={regionId} onChange={(event) => onSelectRegion(event.target.value)}>
             {(library?.regions || []).map((region) => (
-              <button
-                key={region.id}
-                type="button"
-                className={`vf-reader__wire-region ${region.id === regionId ? 'vf-reader__wire-region--active' : ''}`}
-                onClick={() => onSelectRegion(region.id)}
-              >
+              <option key={region.id} value={region.id}>
                 {region.label}
-              </button>
+              </option>
             ))}
-          </div>
-
-          <div className="vf-reader__wire-rail">
-            <strong>top trending</strong>
-            {topTrendingRows.length === 0 && <p>No surfaced titles yet.</p>}
-            {topTrendingRows.map((item) => (
-              <button key={`trend-${item.id}`} type="button" onClick={() => onSelectItem(item.id)}>
-                {item.title}
-              </button>
-            ))}
-          </div>
-
-          <div className="vf-reader__wire-rail">
-            <strong>populars</strong>
-            {popularRows.length === 0 && <p>No continue-reading items yet.</p>}
-            {popularRows.map((item) => (
-              <button key={`popular-${item.id}`} type="button" onClick={() => onSelectItem(item.id)}>
-                {item.title}
-              </button>
-            ))}
-          </div>
-
-          <div className="vf-reader__wire-rail">
-            <strong>new updates</strong>
-            {updateRows.length === 0 && <p>Nothing new yet.</p>}
-            {updateRows.map((item) => (
-              <button key={`update-${item.id}`} type="button" onClick={() => onSelectItem(item.id)}>
-                {item.title}
-              </button>
-            ))}
-          </div>
-
-          <div className="vf-reader__wire-import">
-            <strong>import</strong>
-            <p>Upload `.txt .md .docx .pdf .epub .cbz .zip .png .jpg .jpeg .webp` and open directly in player.</p>
-            <button type="button" className="vf-reader__btn vf-reader__btn--secondary" onClick={onOpenTools}>
-              Open Import Tools
-            </button>
-          </div>
-
-          <div className="vf-reader__wire-actions">
-            <button
-              type="button"
-              className="vf-reader__btn vf-reader__btn--primary"
-              onClick={canResume ? onResumeSession : onPrimaryAction}
-              disabled={!canResume && Boolean(currentPrimaryAction?.disabled)}
-            >
-              {canResume ? 'Resume' : currentPrimaryAction?.label || 'Play / Push'}
-            </button>
-            <button type="button" className="vf-reader__btn vf-reader__btn--secondary" onClick={onOpenAudit}>
-              AI Detected Text
-            </button>
-          </div>
-        </aside>
-
-        <section className="vf-reader__wire-book">
-          <header>
-            <strong>novel/book player</strong>
-            <span>{featuredBook?.title || 'No book selected'}</span>
-          </header>
-          <div className="vf-reader__wire-scroll">
-            {bookPreviewLines.length === 0 && <p>Pick a title to preview highlighted reading text.</p>}
-            {bookPreviewLines.map((line, index) => (
-              <p key={`book-line-${index}`} className={index === 0 ? 'vf-reader__wire-line--active' : ''}>
-                {line}
-              </p>
-            ))}
-          </div>
-          <footer>
-            <span>{featuredBook ? formatCompactStat(featuredBook) : resultsCountLabel}</span>
-            <span>{featuredBook ? formatProgressLabel(featuredBook) : ''}</span>
-          </footer>
-        </section>
-
-        <section className="vf-reader__wire-comic">
-          <header>
-            <strong>manga/comic</strong>
-            <span>{featuredComic?.title || 'No comic selected'}</span>
-          </header>
-          <div className="vf-reader__wire-comic-stage">
-            {comicCover ? (
-              <img src={comicCover} alt={featuredComic?.title || 'Comic cover'} />
-            ) : (
-              <div className="vf-reader__wire-comic-placeholder">
-                <Sparkles size={20} />
-                <span>Import comic panels to preview.</span>
-              </div>
-            )}
-            {comicPreview.length > 0 && (
-              <div className="vf-reader__wire-comic-caption">
-                <p className="vf-reader__wire-line--active">{comicPreview[0]}</p>
-                {comicPreview[1] ? <p>{comicPreview[1]}</p> : null}
-              </div>
-            )}
-          </div>
-        </section>
+          </select>
+          <button type="button" className="vf-reader-home__ghost" onClick={onOpenSettings}>
+            filter
+          </button>
+        </div>
       </section>
 
-      {isLoading && (
-        <div className="vf-reader__wire-loading">Loading library data...</div>
-      )}
+      <section className="vf-reader-home__hero">
+        <div className="vf-reader-home__hero-copy">
+          <div className="vf-reader-home__eyebrow">
+            <Compass size={14} />
+            Reader Home
+          </div>
+          <h2>Resume first, import fast, and keep discovery below the fold until you need it.</h2>
+          <p>
+            {resultsCountLabel}. Continue active sessions, reopen your latest imports, or jump into discovery only after your production work is in motion.
+          </p>
+          <div className="vf-reader-home__surface-strip">
+            {SURFACE_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className={`vf-reader-home__chip ${surface === option.id ? 'vf-reader-home__chip--active' : ''}`}
+                onClick={() => onSelectSurface(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="vf-reader-home__hero-side">
+          {resumeSession && resumeItem ? (
+            <button type="button" className="vf-reader-home__resume-card" onClick={onResumeSession} aria-label="Continue Reading">
+              <Sparkles size={18} />
+              <div>
+                <strong>Continue reading</strong>
+                <p>{resumeItem.title} • {formatProgressLabel(resumeItem)}</p>
+              </div>
+            </button>
+          ) : null}
+
+          {latestImport ? (
+            <button type="button" className="vf-reader-home__focus-card" onClick={() => onOpenItem(latestImport.id)}>
+              <span>Latest import</span>
+              <strong>{latestImport.title}</strong>
+              <p>{latestImport.summary || latestImport.excerpt || 'Jump back into your most recent imported title.'}</p>
+              <div className="vf-reader-home__focus-meta">
+                <span>{formatCompactStat(latestImport)}</span>
+                <span>{formatProgressLabel(latestImport)}</span>
+              </div>
+            </button>
+          ) : null}
+
+          <button type="button" className="vf-reader-home__import-card" onClick={onOpenImport}>
+            <Import size={18} />
+            <div>
+              <strong>Import to player</strong>
+              <p>Upload a book, novel, manga, or comic and open it directly in the matching Reader player.</p>
+            </div>
+          </button>
+
+          <div className="vf-reader-home__focus-card">
+            <span>Selected</span>
+            <strong>{featuredItem?.title || 'Choose a title'}</strong>
+            <p>{selectedSummary}</p>
+            <div className="vf-reader-home__focus-meta">
+              <span>{featuredItem ? formatCompactStat(featuredItem) : 'No title selected'}</span>
+              <span>{featuredItem ? featuredItem.license : 'Imports and legal discovery only'}</span>
+            </div>
+            {featuredItem ? (
+              <button type="button" className="vf-reader-home__primary" onClick={() => onOpenItem(featuredItem.id)}>
+                <PlayCircle size={16} />
+                Open Now
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </section>
+
+      <div className="vf-reader-home__shelves">
+        <ShelfSection
+          title="Continue Reading"
+          eyebrow="Creator Queue"
+          items={continueReading}
+          selectedItemId={selectedItemId}
+          onSelectItem={onSelectItem}
+          onOpenItem={onOpenItem}
+          resolveMediaUrl={resolveMediaUrl}
+          formatCompactStat={formatCompactStat}
+          formatProgressLabel={formatProgressLabel}
+        />
+        <ShelfSection
+          title="Recent Imports"
+          eyebrow="Your Library"
+          items={recentImports}
+          selectedItemId={selectedItemId}
+          onSelectItem={onSelectItem}
+          onOpenItem={onOpenItem}
+          resolveMediaUrl={resolveMediaUrl}
+          formatCompactStat={formatCompactStat}
+          formatProgressLabel={formatProgressLabel}
+        />
+        <ShelfSection
+          title="Top Trending"
+          eyebrow="Discovery Rail"
+          items={discoveryRail}
+          selectedItemId={selectedItemId}
+          onSelectItem={onSelectItem}
+          onOpenItem={onOpenItem}
+          resolveMediaUrl={resolveMediaUrl}
+          formatCompactStat={formatCompactStat}
+          formatProgressLabel={formatProgressLabel}
+        />
+        <ShelfSection
+          title="New Arrivals"
+          eyebrow="Discovery Rail"
+          items={newArrivals}
+          selectedItemId={selectedItemId}
+          onSelectItem={onSelectItem}
+          onOpenItem={onOpenItem}
+          resolveMediaUrl={resolveMediaUrl}
+          formatCompactStat={formatCompactStat}
+          formatProgressLabel={formatProgressLabel}
+        />
+      </div>
+
+      {isLoading ? <div className="vf-reader-home__loading">Loading Reader library...</div> : null}
+      {filteredItems.length === 0 && !isLoading ? (
+        <div className="vf-reader-home__loading">No titles match the current search or surface filter.</div>
+      ) : null}
     </div>
   );
 };
-

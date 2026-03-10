@@ -5,6 +5,9 @@ import { parseMultiSpeakerScript } from '../../../../services/geminiService';
 import { readStorageJson, writeStorageJson } from '../../../shared/storage/localStore';
 import { STORAGE_KEYS } from '../../../shared/storage/keys';
 import { resolveApiUrl } from '../../../shared/api/config';
+import { reportFrontendSignal } from '../../../shared/telemetry/frontendErrors';
+import { useWorkspaceViewport } from '../../../shared/ui/useWorkspaceViewport';
+import { resolveMusicTrackUrlById } from '../../../shared/media/audioCatalog';
 import { useUser } from '../../auth/context/UserContext';
 import { autoAssignSpeakerVoices } from '../../../shared/voices/castAssignment';
 import {
@@ -12,7 +15,6 @@ import {
   createReaderSession,
   createReaderUpload,
   deleteReaderSession,
-  exportReaderSessionAudio,
   getReaderLegalAck,
   getReaderLibrary,
   getReaderSession,
@@ -23,35 +25,29 @@ import {
 import {
   filterReaderLibraryItems,
   getReaderAutoAdvanceDelay,
-  getReaderPrimaryAction,
   isReaderAutoSwipeAvailable,
   type ReaderLibraryFilters,
-  type ReaderSortOption,
   type ReaderSurfaceFilter,
 } from '../model/library';
 import {
   getReaderAudioSyncFallbackDelay,
   getReaderDeleteCountdownLabel,
   READER_BILLING_RULE,
+  shouldRunReaderBackgroundPolling,
   shouldTriggerReaderPanelPrefetch,
   shouldTriggerReaderWindowPrefetch,
 } from '../model/session';
-import { formatReaderMultiSpeakerMode, getReaderEffectiveMultiSpeakerMode } from '../model/multiSpeaker';
 import { ReaderBrowseHome } from './ReaderBrowseHome';
-import { ReaderControlPanel } from './ReaderControlPanel';
 import { ReaderPlaybackStage } from './ReaderPlaybackStage';
 import { ReaderPlayerDock } from './ReaderStickyDock';
-import { deriveReaderAuditModel } from './readerAudit';
+import { ReaderUtilityTray } from './ReaderUtilityTray';
 import { getReaderThemeClassName } from './readerTheme';
 import type {
   PlaylistItem,
   ReaderAutoAdvanceProfile,
   ReaderAudioEngine,
-  ReaderContentFilter,
-  ReaderPanelSection,
-  ReaderProgressFilter,
+  ReaderUtilityPanel,
   ReaderResolvedTheme,
-  ReaderViewMode,
   UploadContentType,
 } from './readerTypes';
 import './reader.css';
@@ -65,47 +61,25 @@ interface ReaderTabContentProps {
 interface ReaderPreferences {
   surface: ReaderSurfaceFilter;
   regionId: string;
-  musicTrackId: string;
-  speechVolume: number;
-  musicVolume: number;
-  panelCollapsed: boolean;
   searchQuery: string;
   targetLanguage: string;
   pageViewMode: 'original' | 'translated';
   ttsLanguageMode: 'auto' | 'source' | 'target';
-  provider: string;
-  collection: string;
-  progress: ReaderProgressFilter;
-  contentKind: ReaderContentFilter;
-  sort: ReaderSortOption;
-  viewMode: ReaderViewMode;
   autoAdvanceProfile: ReaderAutoAdvanceProfile;
   multiSpeakerEnabled: boolean;
   audioEngine: ReaderAudioEngine;
 }
 
-const READER_DESKTOP_MEDIA_QUERY = '(min-width: 1180px)';
-
 const DEFAULT_PREFS: ReaderPreferences = {
   surface: 'all',
   regionId: 'english',
-  musicTrackId: 'm_none',
-  speechVolume: 1,
-  musicVolume: 0.3,
-  panelCollapsed: false,
   searchQuery: '',
   targetLanguage: '',
   pageViewMode: 'original',
   ttsLanguageMode: 'auto',
-  provider: 'all',
-  collection: 'all',
-  progress: 'all',
-  contentKind: 'all',
-  sort: 'featured',
-  viewMode: 'grid',
   autoAdvanceProfile: 'off',
   multiSpeakerEnabled: true,
-  audioEngine: 'tts_hd',
+  audioEngine: 'native_audio_dialog',
 };
 
 const base64ToObjectUrl = (audioBase64: string, mediaType: string): string | null => {
@@ -124,24 +98,14 @@ const base64ToObjectUrl = (audioBase64: string, mediaType: string): string | nul
 const readPrefs = (settings?: GenerationSettings): ReaderPreferences => {
   const stored = readStorageJson<Partial<ReaderPreferences>>(STORAGE_KEYS.readerPreferences);
   const storedAudioEngine = String(stored?.audioEngine || '').trim().toLowerCase();
-  const audioEngine: ReaderAudioEngine = storedAudioEngine === 'native_audio_dialog' ? 'native_audio_dialog' : 'tts_hd';
+  const audioEngine: ReaderAudioEngine = storedAudioEngine === 'tts_hd' ? 'tts_hd' : 'native_audio_dialog';
   return {
     surface: stored?.surface || DEFAULT_PREFS.surface,
     regionId: typeof stored?.regionId === 'string' && stored.regionId.trim() ? stored.regionId : DEFAULT_PREFS.regionId,
-    musicTrackId: typeof stored?.musicTrackId === 'string' && stored.musicTrackId.trim() ? stored.musicTrackId : String(settings?.musicTrackId || DEFAULT_PREFS.musicTrackId),
-    speechVolume: typeof stored?.speechVolume === 'number' ? stored.speechVolume : Number(settings?.speechVolume ?? DEFAULT_PREFS.speechVolume),
-    musicVolume: typeof stored?.musicVolume === 'number' ? stored.musicVolume : Number(settings?.musicVolume ?? DEFAULT_PREFS.musicVolume),
-    panelCollapsed: typeof stored?.panelCollapsed === 'boolean' ? stored.panelCollapsed : DEFAULT_PREFS.panelCollapsed,
     searchQuery: typeof stored?.searchQuery === 'string' ? stored.searchQuery : DEFAULT_PREFS.searchQuery,
     targetLanguage: typeof stored?.targetLanguage === 'string' ? stored.targetLanguage : DEFAULT_PREFS.targetLanguage,
     pageViewMode: stored?.pageViewMode || DEFAULT_PREFS.pageViewMode,
     ttsLanguageMode: stored?.ttsLanguageMode || DEFAULT_PREFS.ttsLanguageMode,
-    provider: typeof stored?.provider === 'string' ? stored.provider : DEFAULT_PREFS.provider,
-    collection: typeof stored?.collection === 'string' ? stored.collection : DEFAULT_PREFS.collection,
-    progress: stored?.progress || DEFAULT_PREFS.progress,
-    contentKind: stored?.contentKind || DEFAULT_PREFS.contentKind,
-    sort: stored?.sort || DEFAULT_PREFS.sort,
-    viewMode: stored?.viewMode || DEFAULT_PREFS.viewMode,
     autoAdvanceProfile: stored?.autoAdvanceProfile || DEFAULT_PREFS.autoAdvanceProfile,
     multiSpeakerEnabled: typeof stored?.multiSpeakerEnabled === 'boolean'
       ? stored.multiSpeakerEnabled
@@ -200,24 +164,17 @@ const libraryHasSession = (readerLibrary: ReaderLibrary | null | undefined, sess
 };
 
 export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackendUrl, settings, resolvedTheme, onToast }) => {
-  const { characterLibrary, getVoiceForCharacter, updateCharacter } = useUser();
+  const { characterLibrary, getVoiceForCharacter, updateCharacter, isAuthenticated, user } = useUser();
+  const { mode: layoutMode } = useWorkspaceViewport();
   const initialPrefs = useMemo(() => readPrefs(settings), [settings]);
+  const speechVolume = Number(settings?.speechVolume ?? 1);
+  const musicVolume = Number(settings?.musicVolume ?? 0.3);
   const [surface, setSurface] = useState<ReaderSurfaceFilter>(initialPrefs.surface);
   const [regionId, setRegionId] = useState<string>(initialPrefs.regionId);
-  const [musicTrackId, setMusicTrackId] = useState<string>(initialPrefs.musicTrackId);
-  const [speechVolume, setSpeechVolume] = useState<number>(initialPrefs.speechVolume);
-  const [musicVolume, setMusicVolume] = useState<number>(initialPrefs.musicVolume);
-  const [panelCollapsed, setPanelCollapsed] = useState<boolean>(initialPrefs.panelCollapsed);
   const [searchQuery, setSearchQuery] = useState<string>(initialPrefs.searchQuery);
   const [targetLanguageDraft, setTargetLanguageDraft] = useState<string>(initialPrefs.targetLanguage);
   const [pageViewModeDraft, setPageViewModeDraft] = useState<'original' | 'translated'>(initialPrefs.pageViewMode);
   const [ttsLanguageModeDraft, setTtsLanguageModeDraft] = useState<'auto' | 'source' | 'target'>(initialPrefs.ttsLanguageMode);
-  const [provider, setProvider] = useState<string>(initialPrefs.provider);
-  const [collection, setCollection] = useState<string>(initialPrefs.collection);
-  const [progress, setProgress] = useState<ReaderProgressFilter>(initialPrefs.progress);
-  const [contentKind, setContentKind] = useState<ReaderContentFilter>(initialPrefs.contentKind);
-  const [sort, setSort] = useState<ReaderSortOption>(initialPrefs.sort);
-  const [viewMode, setViewMode] = useState<ReaderViewMode>(initialPrefs.viewMode);
   const [library, setLibrary] = useState<ReaderLibrary | null>(null);
   const [session, setSession] = useState<ReaderSession | null>(null);
   const [resumeSession, setResumeSession] = useState<ReaderSession | null>(null);
@@ -238,6 +195,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   const [multiSpeakerEnabledDraft, setMultiSpeakerEnabledDraft] = useState<boolean>(initialPrefs.multiSpeakerEnabled);
   const [audioEngineDraft, setAudioEngineDraft] = useState<ReaderAudioEngine>(initialPrefs.audioEngine);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
+  const [resolvedMusicTrackUrl, setResolvedMusicTrackUrl] = useState<string>('');
   const [activeQueueIndex, setActiveQueueIndex] = useState<number>(0);
   const [speechProgressPct, setSpeechProgressPct] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -248,12 +206,14 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [isAutoAssigningCast, setIsAutoAssigningCast] = useState<boolean>(false);
   const [autoSwipePausedUntil, setAutoSwipePausedUntil] = useState<number>(0);
-  const [activePanel, setActivePanel] = useState<ReaderPanelSection>('library');
+  const [activeUtilityPanel, setActiveUtilityPanel] = useState<ReaderUtilityPanel | null>(null);
+  const [pageVisibility, setPageVisibility] = useState<DocumentVisibilityState>(
+    typeof document === 'undefined' ? 'visible' : document.visibilityState
+  );
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const speechAudioRef = useRef<HTMLAudioElement | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
   const readerRootRef = useRef<HTMLDivElement | null>(null);
-  const controlPanelRef = useRef<HTMLDivElement | null>(null);
   const fetchedAudioJobIdsRef = useRef<Set<string>>(new Set());
   const prefetchedWindowKeysRef = useRef<Set<string>>(new Set());
   const prefetchedPanelKeysRef = useRef<Set<string>>(new Set());
@@ -268,12 +228,10 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   const audioSyncFallbackTimerRef = useRef<number | null>(null);
   const lastAudioSyncFallbackKeyRef = useRef<string>('');
   const lastAutoSaveSignatureRef = useRef<string>('');
+  const lastLayoutTelemetryRef = useRef<string>('');
+  const lastPanelTelemetryRef = useRef<string>('');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [isDesktopLayout, setIsDesktopLayout] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia(READER_DESKTOP_MEDIA_QUERY).matches;
-  });
-  const isDesktopPanelCollapsed = isDesktopLayout && panelCollapsed;
+  const readerAuthKey = isAuthenticated ? String(user.uid || '').trim() || 'authenticated' : '';
 
   useEffect(() => {
     sessionIdRef.current = session?.id || '';
@@ -295,19 +253,6 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   }, []);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
-    const mediaQuery = window.matchMedia(READER_DESKTOP_MEDIA_QUERY);
-    const syncLayout = () => setIsDesktopLayout(mediaQuery.matches);
-    syncLayout();
-    if (typeof mediaQuery.addEventListener === 'function') {
-      mediaQuery.addEventListener('change', syncLayout);
-      return () => mediaQuery.removeEventListener('change', syncLayout);
-    }
-    mediaQuery.addListener(syncLayout);
-    return () => mediaQuery.removeListener(syncLayout);
-  }, []);
-
-  useEffect(() => {
     if (typeof document === 'undefined') return undefined;
     const syncFullscreen = () => {
       const fullscreenElement = document.fullscreenElement;
@@ -322,25 +267,46 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     writeStorageJson(STORAGE_KEYS.readerPreferences, {
       surface,
       regionId,
-      musicTrackId,
-      speechVolume,
-      musicVolume,
-      panelCollapsed,
       searchQuery,
       targetLanguage: targetLanguageDraft,
       pageViewMode: pageViewModeDraft,
       ttsLanguageMode: ttsLanguageModeDraft,
-      provider,
-      collection,
-      progress,
-      contentKind,
-      sort,
-      viewMode,
       autoAdvanceProfile: autoAdvanceDraft,
       multiSpeakerEnabled: multiSpeakerEnabledDraft,
       audioEngine: audioEngineDraft,
     } satisfies ReaderPreferences);
-  }, [audioEngineDraft, autoAdvanceDraft, collection, contentKind, multiSpeakerEnabledDraft, musicTrackId, musicVolume, pageViewModeDraft, panelCollapsed, progress, provider, regionId, searchQuery, sort, speechVolume, surface, targetLanguageDraft, ttsLanguageModeDraft, viewMode]);
+  }, [audioEngineDraft, autoAdvanceDraft, multiSpeakerEnabledDraft, pageViewModeDraft, regionId, searchQuery, surface, targetLanguageDraft, ttsLanguageModeDraft]);
+
+  useEffect(() => {
+    const signature = `${layoutMode}|${workspaceMode}|${Boolean(session?.id)}`;
+    if (lastLayoutTelemetryRef.current === signature) return;
+    lastLayoutTelemetryRef.current = signature;
+    void reportFrontendSignal({
+      message: 'reader.layout_mode',
+      component: 'ReaderTabContent',
+      metadata: {
+        layoutMode,
+        workspaceMode,
+        hasSession: Boolean(session?.id),
+      },
+    });
+  }, [layoutMode, session?.id, workspaceMode]);
+
+  useEffect(() => {
+    if (!activeUtilityPanel) return;
+    const signature = `${layoutMode}|${workspaceMode}|${activeUtilityPanel}`;
+    if (lastPanelTelemetryRef.current === signature) return;
+    lastPanelTelemetryRef.current = signature;
+    void reportFrontendSignal({
+      message: 'reader.panel_open',
+      component: 'ReaderTabContent',
+      metadata: {
+        layoutMode,
+        workspaceMode,
+        panel: activeUtilityPanel,
+      },
+    });
+  }, [activeUtilityPanel, layoutMode, workspaceMode]);
 
   useEffect(() => () => {
     Object.values(audioUrls).forEach((url) => {
@@ -402,18 +368,27 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   }, [deferredSearchQuery, mediaBackendUrl, onToast, regionId, surface]);
 
   useEffect(() => {
-    const loadKey = mediaBackendUrl;
+    if (!readerAuthKey) {
+      lastAckLoadKeyRef.current = '';
+      return;
+    }
+    const loadKey = `${mediaBackendUrl}|${readerAuthKey}`;
     if (lastAckLoadKeyRef.current === loadKey) return;
     lastAckLoadKeyRef.current = loadKey;
     void loadAck();
-  }, [loadAck, mediaBackendUrl]);
+  }, [loadAck, mediaBackendUrl, readerAuthKey]);
 
   useEffect(() => {
-    const loadKey = `${mediaBackendUrl}|${surface}|${regionId}|${deferredSearchQuery.trim()}`;
+    if (!readerAuthKey) {
+      lastLibraryLoadKeyRef.current = '';
+      setIsLoading(false);
+      return;
+    }
+    const loadKey = `${mediaBackendUrl}|${readerAuthKey}|${surface}|${regionId}|${deferredSearchQuery.trim()}`;
     if (lastLibraryLoadKeyRef.current === loadKey) return;
     lastLibraryLoadKeyRef.current = loadKey;
     void loadLibrary();
-  }, [deferredSearchQuery, loadLibrary, mediaBackendUrl, regionId, surface]);
+  }, [deferredSearchQuery, loadLibrary, mediaBackendUrl, readerAuthKey, regionId, surface]);
 
   useEffect(() => {
     if (workspaceMode !== 'playback' || !session?.id) return;
@@ -503,19 +478,20 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     };
   }, [loadLibrary, mediaBackendUrl, onToast, session?.id, workspaceMode]);
 
-  const activeMusicTrack = useMemo(() => MUSIC_TRACKS.find((item) => item.id === musicTrackId), [musicTrackId]);
+  const effectiveMusicTrackId = session?.musicTrackId || String(settings?.musicTrackId || 'm_none');
+  const activeMusicTrack = useMemo(() => MUSIC_TRACKS.find((item) => item.id === effectiveMusicTrackId), [effectiveMusicTrackId]);
 
   const filters = useMemo<ReaderLibraryFilters>(
     () => ({
       surface,
       search: deferredSearchQuery,
-      provider,
-      contentKind,
-      progress,
-      collection,
-      sort,
+      provider: 'all',
+      contentKind: 'all',
+      progress: 'all',
+      collection: 'all',
+      sort: 'featured',
     }),
-    [collection, contentKind, deferredSearchQuery, progress, provider, sort, surface]
+    [deferredSearchQuery, surface]
   );
 
   const filteredItems = useMemo(() => filterReaderLibraryItems(library?.items || [], filters), [filters, library?.items]);
@@ -707,23 +683,6 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     return [...names];
   }, [castDraft, previewScriptText]);
 
-  const multiSpeakerMode = useMemo(
-    () =>
-      getReaderEffectiveMultiSpeakerMode(
-        session,
-        {
-          multiSpeakerEnabled: multiSpeakerEnabledDraft,
-          previewText: previewScriptText,
-          castMemory: castDraft,
-        }
-      ),
-    [castDraft, multiSpeakerEnabledDraft, previewScriptText, session]
-  );
-
-  const multiSpeakerStatusLabel = useMemo(
-    () => formatReaderMultiSpeakerMode(multiSpeakerMode),
-    [multiSpeakerMode]
-  );
   const voiceModeDraft = useMemo<'single' | 'multi'>(
     () => (multiSpeakerEnabledDraft ? 'multi' : 'single'),
     [multiSpeakerEnabledDraft]
@@ -744,12 +703,24 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   }, [session]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const syncVisibility = () => setPageVisibility(document.visibilityState);
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => document.removeEventListener('visibilitychange', syncVisibility);
+  }, []);
+
+  useEffect(() => {
     completedJobs.forEach((jobId) => {
       if (audioUrls[jobId] || fetchedAudioJobIdsRef.current.has(jobId)) return;
       fetchedAudioJobIdsRef.current.add(jobId);
       void getReaderTtsJobAudio(mediaBackendUrl, jobId)
         .then((payload) => {
-          const url = payload.audioBase64 ? base64ToObjectUrl(payload.audioBase64, payload.mediaType || 'audio/wav') : null;
+          const url = payload.blob
+            ? URL.createObjectURL(payload.blob)
+            : payload.audioBase64
+              ? base64ToObjectUrl(payload.audioBase64, payload.mediaType || 'audio/wav')
+              : null;
           if (!url) return;
           setAudioUrls((prev) => ({ ...prev, [jobId]: url }));
         })
@@ -883,17 +854,29 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   }, [speechVolume]);
 
   useEffect(() => {
+    let active = true;
+    void (async () => {
+      const nextUrl = await resolveMusicTrackUrlById(String(activeMusicTrack?.id || ''), activeMusicTrack?.url || '');
+      if (!active) return;
+      setResolvedMusicTrackUrl(nextUrl);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeMusicTrack]);
+
+  useEffect(() => {
     const audio = musicAudioRef.current;
     if (!audio || !activeMusicTrack) return;
     audio.loop = true;
-    audio.src = activeMusicTrack.url || '';
+    audio.src = resolvedMusicTrackUrl || '';
     audio.volume = Math.max(0, Math.min(1, isSpeechPlaying ? musicVolume * 0.45 : musicVolume));
-    if (isMusicPlaying && activeMusicTrack.url) {
+    if (isMusicPlaying && resolvedMusicTrackUrl) {
       void audio.play().catch(() => setIsMusicPlaying(false));
     } else {
       audio.pause();
     }
-  }, [activeMusicTrack, isMusicPlaying, isSpeechPlaying, musicVolume]);
+  }, [activeMusicTrack, isMusicPlaying, isSpeechPlaying, musicVolume, resolvedMusicTrackUrl]);
 
   const buildRestoreStatePayload = useCallback(
     (overrides?: { activeItemIndex?: number; activeUnitId?: string; viewportAnchor?: string }) => {
@@ -984,12 +967,14 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
   }, [buildLiveAutosavePayload, commitProgress]);
 
   useEffect(() => {
-    if (!session?.id || workspaceMode !== 'playback') return undefined;
+    if (!shouldRunReaderBackgroundPolling({ sessionId: session?.id, workspaceMode, visibilityState: pageVisibility })) {
+      return undefined;
+    }
     const timer = window.setInterval(() => {
       flushLiveAutosave(false);
     }, 10000);
     return () => window.clearInterval(timer);
-  }, [flushLiveAutosave, session?.id, workspaceMode]);
+  }, [flushLiveAutosave, pageVisibility, session?.id, workspaceMode]);
 
   useEffect(() => {
     if (!session?.id || workspaceMode !== 'playback') return undefined;
@@ -1215,6 +1200,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
           setSession(nextSession);
           setResumeSession(nextSession);
           setWorkspaceMode('playback');
+          setActiveUtilityPanel(null);
           setCastDraft(nextSession.castMemory || {});
           setNarratorVoiceDraft(String(nextSession.narratorVoiceId || nextSession.castMemory?.Narrator || narratorVoiceDraft));
           setUnitOverridesDraft(nextSession.unitOverrides || {});
@@ -1264,6 +1250,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       setSession(nextSession);
       setResumeSession(nextSession);
       setWorkspaceMode('playback');
+      setActiveUtilityPanel(null);
       setCastDraft(nextSession.castMemory || {});
       setNarratorVoiceDraft(String(nextSession.narratorVoiceId || nextSession.castMemory?.Narrator || VOICES[0]?.id || 'v22'));
       setUnitOverridesDraft(nextSession.unitOverrides || {});
@@ -1284,7 +1271,16 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       }
       setActiveQueueIndex(0);
     });
-  }, [mediaBackendUrl, onToast, resumeSession, resumeSessionItem]);
+    void reportFrontendSignal({
+      message: 'reader.playback_resume',
+      component: 'ReaderTabContent',
+      metadata: {
+        layoutMode,
+        sessionId: nextSession.id,
+        contentKind: nextSession.contentKind,
+      },
+    });
+  }, [layoutMode, mediaBackendUrl, onToast, resumeSession, resumeSessionItem]);
 
   const handlePrimaryAction = useCallback(async () => {
     if (!activeCatalogItem) return;
@@ -1294,6 +1290,50 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     }
     await startSession(activeCatalogItem, { autoPlay: true });
   }, [activeCatalogItem, handleResumeSession, shouldResumeActiveCatalogItem, startSession]);
+
+  const toggleUtilityPanel = useCallback((panel: ReaderUtilityPanel) => {
+    setActiveUtilityPanel((current) => (current === panel ? null : panel));
+  }, []);
+
+  const handleOpenTools = useCallback(() => {
+    setActiveUtilityPanel((current) => current || (workspaceMode === 'playback' ? 'settings' : 'import'));
+  }, [workspaceMode]);
+
+  const handleSelectUtilityPanel = useCallback((panel: ReaderUtilityPanel) => {
+    setActiveUtilityPanel(panel);
+  }, []);
+
+  const handleOpenItem = useCallback(
+    (itemId: string) => {
+      const nextItem =
+        filteredItems.find((item) => item.id === itemId)
+        || (library?.items || []).find((item) => item.id === itemId)
+        || null;
+      if (!nextItem) return;
+      setSelectedItemId(nextItem.id);
+      setActiveUtilityPanel(null);
+      void (async () => {
+        const shouldResumeItem = Boolean(
+          !session
+          && resumeSession?.id
+          && resumeSessionItem?.id
+          && resumeSessionItem.id === nextItem.id
+        );
+        if (shouldResumeItem) {
+          await handleResumeSession();
+          return;
+        }
+        await startSession(nextItem, { autoPlay: true });
+      })();
+    },
+    [filteredItems, handleResumeSession, library?.items, resumeSession?.id, resumeSessionItem?.id, session, startSession]
+  );
+
+  const handleGoHome = useCallback(() => {
+    setWorkspaceMode('browse');
+    setActiveUtilityPanel(null);
+    autoplayPendingRef.current = false;
+  }, []);
 
   const handleAudioEngineChange = useCallback(
     (nextEngine: ReaderAudioEngine) => {
@@ -1309,17 +1349,6 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     },
     [activeItem?.key, activeQueueIndex, commitProgress, session?.id]
   );
-
-  const openPanel = useCallback((panel: ReaderPanelSection) => {
-    setActivePanel(panel);
-    if (isDesktopLayout) {
-      setPanelCollapsed(false);
-      return;
-    }
-    window.requestAnimationFrame(() => {
-      controlPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
-  }, [isDesktopLayout]);
 
   const handleAutoAssignCast = useCallback(() => {
     if (!multiSpeakerEnabledDraft) {
@@ -1390,6 +1419,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       setUploadContentType('auto');
       setSurface('uploads');
       setSelectedItemId(created.id);
+      setActiveUtilityPanel(null);
       await loadLibrary();
       await startSession(created, { forceNew: true, autoPlay: true });
       onToast(`Imported and opened in player as ${created.contentKind}.`, 'success');
@@ -1400,24 +1430,6 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     }
   }, [loadLibrary, mediaBackendUrl, onToast, regionId, selectedFiles, startSession, uploadContentType, uploadOwnershipBasis, uploadTitle]);
 
-  const handleExport = useCallback(async () => {
-    if (!session?.id) return;
-    try {
-      const blob = await exportReaderSessionAudio(mediaBackendUrl, session.id);
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `${session.title.replace(/[^a-z0-9]+/gi, '_').toLowerCase() || 'reader_audio'}.wav`;
-      anchor.click();
-      URL.revokeObjectURL(url);
-      setSession(await getReaderSession(mediaBackendUrl, session.id));
-      await loadLibrary();
-      onToast('Reader audio exported.', 'success');
-    } catch (error) {
-      onToast(String((error as Error)?.message || 'Reader export is not ready yet.'), 'error');
-    }
-  }, [loadLibrary, mediaBackendUrl, onToast, session]);
-
   const handleSavepoint = useCallback(async () => {
     if (!session?.id) return;
     setIsSaving(true);
@@ -1425,7 +1437,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       const savePayload: Parameters<typeof saveReaderSession>[2] = {
         castOverrides: castDraft,
         autoAdvanceProfile: session.contentKind === 'comic' ? autoAdvanceDraft : 'off',
-        musicTrackId,
+        musicTrackId: effectiveMusicTrackId,
         targetLanguage: targetLanguageDraft,
         pageViewMode: pageViewModeDraft,
         ttsLanguageMode: ttsLanguageModeDraft,
@@ -1453,7 +1465,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     } finally {
       setIsSaving(false);
     }
-  }, [audioEngineDraft, autoAdvanceDraft, buildRestoreStatePayload, castDraft, loadLibrary, mediaBackendUrl, multiSpeakerEnabledDraft, musicTrackId, narratorVoiceDraft, onToast, pageViewModeDraft, readingModeDraft, session, targetLanguageDraft, ttsLanguageModeDraft, unitOverridesDraft, voiceModeDraft]);
+  }, [audioEngineDraft, autoAdvanceDraft, buildRestoreStatePayload, castDraft, effectiveMusicTrackId, loadLibrary, mediaBackendUrl, multiSpeakerEnabledDraft, narratorVoiceDraft, onToast, pageViewModeDraft, readingModeDraft, session, targetLanguageDraft, ttsLanguageModeDraft, unitOverridesDraft, voiceModeDraft]);
 
   const handleApplyDetectedTextOverride = useCallback(async () => {
     if (!session?.id || !activeDetectedUnitId) return;
@@ -1521,6 +1533,7 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       setWorkspaceMode('browse');
       setResumeSession(null);
       setSession(null);
+      setActiveUtilityPanel(null);
       setActiveQueueIndex(0);
       setSpeechProgressPct(0);
       setIsSpeechBuffering(false);
@@ -1550,27 +1563,8 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
     });
   }, [activeItem, isSpeechPlaying, onToast]);
 
-  const currentPrimaryAction = useMemo(
-    () => (activeCatalogItem ? getReaderPrimaryAction(activeCatalogItem) : null),
-    [activeCatalogItem]
-  );
   const warningCountdown = session?.deleteAtMs ? getReaderDeleteCountdownLabel(session.deleteAtMs) : '03:00';
   const resultsCountLabel = `${filteredItems.length.toLocaleString()} title${filteredItems.length === 1 ? '' : 's'}`;
-
-  const toggleFullscreen = useCallback(async () => {
-    if (typeof document === 'undefined') return;
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-        return;
-      }
-      if (readerRootRef.current?.requestFullscreen) {
-        await readerRootRef.current.requestFullscreen();
-      }
-    } catch {
-      onToast('Fullscreen mode is not available in this browser context.', 'info');
-    }
-  }, [onToast]);
 
   const targetLanguageLabel = useMemo(
     () => findLanguageLabel(session?.targetLanguage || targetLanguageDraft || activeCatalogItem?.sourceLanguage),
@@ -1587,25 +1581,9 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
       || (activeAudioEngine === 'native_audio_dialog' ? 'active' : 'active')
   ).trim().toLowerCase() || 'active';
   const pageViewModeLabel = pageViewModeDraft === 'translated' ? 'Translated Page View' : 'Original Page View';
-  const ttsLanguageModeLabel =
-    ttsLanguageModeDraft === 'target' ? `Target (${targetLanguageLabel})` : ttsLanguageModeDraft === 'source' ? 'Source' : 'Auto';
   const isPlaybackMode = workspaceMode === 'playback' && Boolean(session);
-  const rootClassName = `${getReaderThemeClassName(resolvedTheme)}${isFullscreen ? ' vf-reader--fullscreen' : ''}`;
-  const workspaceClassName = `vf-reader__workspace ${isPlaybackMode ? 'vf-reader__workspace--playback' : 'vf-reader__workspace--browse'}${isDesktopPanelCollapsed ? ' vf-reader__workspace--panel-collapsed' : ''}`;
-  const auditModel = useMemo(
-    () =>
-      deriveReaderAuditModel({
-        selectedItem: activeCatalogItem,
-        session,
-        billingLabel,
-        warningCountdown,
-        targetLanguageLabel,
-        pageViewModeLabel,
-        ttsLanguageModeLabel,
-        multiSpeakerLabel: multiSpeakerStatusLabel,
-      }),
-    [activeCatalogItem, billingLabel, multiSpeakerStatusLabel, pageViewModeLabel, session, targetLanguageLabel, ttsLanguageModeLabel, warningCountdown]
-  );
+  const rootClassName = `${getReaderThemeClassName(resolvedTheme)} vf-reader--layout-${layoutMode}${isFullscreen ? ' vf-reader--fullscreen' : ''}${activeUtilityPanel ? ' vf-reader--tray-open' : ''}`;
+  const workspaceClassName = `vf-reader__workspace vf-reader__workspace--${layoutMode} ${isPlaybackMode ? 'vf-reader__workspace--playback' : 'vf-reader__workspace--browse'}${activeUtilityPanel ? ' vf-reader__workspace--has-tray' : ''}`;
   const selectQueueIndexFromWindow = useCallback(
     (startChar: number | undefined) => {
       const nextIndex = playlist.findIndex((entry) => entry.kind === 'window' && entry.startChar === startChar);
@@ -1659,8 +1637,6 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
                     session={session}
                     sessionItem={sessionItem}
                     activeItem={activeItem}
-                    isFullscreen={isFullscreen}
-                    onToggleFullscreen={() => void toggleFullscreen()}
                     onSelectWindow={selectQueueIndexFromWindow}
                     onSelectPanel={selectQueueIndexFromPanel}
                     resolveMediaUrl={resolveMediaUrl}
@@ -1676,24 +1652,22 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
                     library={library}
                     filteredItems={filteredItems}
                     selectedItem={selectedItem}
+                    selectedItemId={selectedItemId}
                     resumeSession={resumeSession}
                     resumeItem={resumeSessionItem}
                     surface={surface}
                     regionId={regionId}
                     searchQuery={searchQuery}
                     resultsCountLabel={resultsCountLabel}
-                    viewMode={viewMode}
                     isLoading={isLoading}
-                    currentPrimaryAction={currentPrimaryAction}
                     onSelectSurface={setSurface}
                     onSelectRegion={setRegionId}
                     onSetSearchQuery={setSearchQuery}
                     onSelectItem={setSelectedItemId}
-                    onPrimaryAction={() => void handlePrimaryAction()}
+                    onOpenItem={handleOpenItem}
                     onResumeSession={() => void handleResumeSession()}
-                    onOpenTools={() => openPanel('tools')}
-                    onOpenAudit={() => openPanel('audit')}
-                    onSetViewMode={setViewMode}
+                    onOpenImport={() => toggleUtilityPanel('import')}
+                    onOpenSettings={() => toggleUtilityPanel('settings')}
                     resolveMediaUrl={resolveMediaUrl}
                     formatCompactStat={formatCompactStat}
                     formatProgressLabel={formatProgressLabel}
@@ -1701,106 +1675,66 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
                 )}
               </div>
 
-              <div
-                ref={controlPanelRef}
-                className={`vf-reader__workspace-side${isDesktopPanelCollapsed ? ' vf-reader__workspace-side--collapsed' : ''}`}
-              >
-                <ReaderControlPanel
-                  activePanel={activePanel}
-                  isCollapsed={isDesktopPanelCollapsed}
-                  isCollapsible={isDesktopLayout}
-                  session={session}
-                  selectedItem={selectedBrowseItem}
-                  sessionItem={sessionItem}
-                  currentPrimaryAction={currentPrimaryAction}
-                  library={library}
-                  filteredItems={filteredItems}
-                  selectedItemId={selectedItemId}
-                  resultsCountLabel={resultsCountLabel}
-                  viewMode={viewMode}
-                  legalAck={legalAck}
-                  surface={surface}
-                  regionId={regionId}
-                  searchQuery={searchQuery}
-                  provider={provider}
-                  collection={collection}
-                  contentKind={contentKind}
-                  progress={progress}
-                  sort={sort}
-                  uploadTitle={uploadTitle}
-                  uploadContentType={uploadContentType}
-                  uploadOwnershipBasis={uploadOwnershipBasis}
-                  selectedFiles={selectedFiles}
-                  targetLanguageDraft={targetLanguageDraft}
-                  pageViewModeDraft={pageViewModeDraft}
-                  ttsLanguageModeDraft={ttsLanguageModeDraft}
-                  audioEngineDraft={audioEngineDraft}
-                  audioEngineStatusLabel={audioEngineStatusLabel}
-                  readingModeDraft={readingModeDraft}
-                  autoAdvanceDraft={autoAdvanceDraft}
-                  narratorVoiceId={narratorVoiceDraft}
-                  castDraft={castDraft}
-                  castSpeakers={castSpeakers}
-                  multiSpeakerEnabled={multiSpeakerEnabledDraft}
-                  multiSpeakerStatusLabel={multiSpeakerStatusLabel}
-                  isAutoAssigningCast={isAutoAssigningCast}
-                  activeDetectedUnitId={activeDetectedUnitId}
-                  activeDetectedText={activeDetectedText}
-                  editedDetectedText={detectedTextEditorDraft}
-                  hasEditedTextDirty={hasDetectedTextDirty}
-                  isSaving={isSaving}
-                  isUploading={isUploading}
-                  auditModel={auditModel}
-                  onPanelChange={setActivePanel}
-                  onToggleCollapsed={() => setPanelCollapsed((current) => !current)}
-                  onPrimaryAction={() => void handlePrimaryAction()}
-                  onExport={() => void handleExport()}
-                  onRefreshLibrary={() => void loadLibrary()}
-                  onSavepoint={() => void handleSavepoint()}
-                  onCloseSession={() => void handleCloseSession()}
-                  onRefreshSession={() => {
-                    const refreshTarget = activeCatalogItem;
-                    if (!refreshTarget) return;
-                    void startSession(refreshTarget, { forceNew: true, autoPlay: true });
-                  }}
-                  onSelectItem={setSelectedItemId}
-                  onSetViewMode={setViewMode}
-                  onSetSurface={setSurface}
-                  onSetRegionId={setRegionId}
-                  onSetSearchQuery={setSearchQuery}
-                  onSetProvider={setProvider}
-                  onSetCollection={setCollection}
-                  onSetContentKind={setContentKind}
-                  onSetProgress={setProgress}
-                  onSetSort={setSort}
-                  onSetUploadTitle={setUploadTitle}
-                  onSetUploadContentType={setUploadContentType}
-                  onSetUploadOwnershipBasis={setUploadOwnershipBasis}
-                  onFileSelection={setSelectedFiles}
-                  onUpload={() => void handleUpload()}
-                  onSetTargetLanguageDraft={setTargetLanguageDraft}
-                  onSetPageViewModeDraft={setPageViewModeDraft}
-                  onSetTtsLanguageModeDraft={setTtsLanguageModeDraft}
-                  onSetAudioEngineDraft={handleAudioEngineChange}
-                  onSetReadingModeDraft={setReadingModeDraft}
-                  onSetAutoAdvanceDraft={setAutoAdvanceDraft}
-                  onSetNarratorVoiceId={setNarratorVoiceDraft}
-                  onCastDraftChange={setCastDraft}
-                  onSetMultiSpeakerEnabled={setMultiSpeakerEnabledDraft}
-                  onAutoAssignCast={handleAutoAssignCast}
-                  onEditedDetectedTextChange={setDetectedTextEditorDraft}
-                  onApplyDetectedTextOverride={() => void handleApplyDetectedTextOverride()}
-                  onResetDetectedTextOverride={() => void handleResetDetectedTextOverride()}
-                  resolveMediaUrl={resolveMediaUrl}
-                  formatCompactStat={formatCompactStat}
-                  formatProgressLabel={formatProgressLabel}
-                />
-              </div>
+              <ReaderUtilityTray
+                layoutMode={layoutMode}
+                panel={activeUtilityPanel}
+                isOpen={Boolean(activeUtilityPanel)}
+                session={session}
+                legalAckAccepted={Boolean(legalAck?.accepted)}
+                regions={library?.regions || []}
+                regionId={regionId}
+                uploadTitle={uploadTitle}
+                uploadContentType={uploadContentType}
+                uploadOwnershipBasis={uploadOwnershipBasis}
+                selectedFiles={selectedFiles}
+                targetLanguageDraft={targetLanguageDraft}
+                pageViewModeDraft={pageViewModeDraft}
+                ttsLanguageModeDraft={ttsLanguageModeDraft}
+                audioEngineDraft={audioEngineDraft}
+                audioEngineStatusLabel={audioEngineStatusLabel}
+                readingModeDraft={readingModeDraft}
+                autoAdvanceDraft={autoAdvanceDraft}
+                narratorVoiceId={narratorVoiceDraft}
+                multiSpeakerEnabled={multiSpeakerEnabledDraft}
+                castDraft={castDraft}
+                castSpeakers={castSpeakers}
+                activeDetectedUnitId={activeDetectedUnitId}
+                editedDetectedText={detectedTextEditorDraft}
+                activeDetectedText={activeDetectedText}
+                hasEditedTextDirty={hasDetectedTextDirty}
+                isSaving={isSaving}
+                isUploading={isUploading}
+                isAutoAssigningCast={isAutoAssigningCast}
+                onClose={() => setActiveUtilityPanel(null)}
+                onSelectPanel={handleSelectUtilityPanel}
+                onSavepoint={() => void handleSavepoint()}
+                onCloseSession={() => void handleCloseSession()}
+                onSetRegionId={setRegionId}
+                onSetUploadTitle={setUploadTitle}
+                onSetUploadContentType={setUploadContentType}
+                onSetUploadOwnershipBasis={setUploadOwnershipBasis}
+                onFileSelection={setSelectedFiles}
+                onUpload={() => void handleUpload()}
+                onSetTargetLanguageDraft={setTargetLanguageDraft}
+                onSetPageViewModeDraft={setPageViewModeDraft}
+                onSetTtsLanguageModeDraft={setTtsLanguageModeDraft}
+                onSetAudioEngineDraft={handleAudioEngineChange}
+                onSetReadingModeDraft={setReadingModeDraft}
+                onSetAutoAdvanceDraft={setAutoAdvanceDraft}
+                onSetNarratorVoiceId={setNarratorVoiceDraft}
+                onSetMultiSpeakerEnabled={setMultiSpeakerEnabledDraft}
+                onCastDraftChange={setCastDraft}
+                onAutoAssignCast={handleAutoAssignCast}
+                onEditedDetectedTextChange={setDetectedTextEditorDraft}
+                onApplyDetectedTextOverride={() => void handleApplyDetectedTextOverride()}
+                onResetDetectedTextOverride={() => void handleResetDetectedTextOverride()}
+              />
             </div>
           </div>
         </div>
 
         <ReaderPlayerDock
+          layoutMode={layoutMode}
           session={session}
           selectedItem={sessionItem || selectedItem}
           activeItem={activeItem}
@@ -1813,24 +1747,24 @@ export const ReaderTabContent: React.FC<ReaderTabContentProps> = ({ mediaBackend
           billingLabel={billingLabel}
           audioEngine={activeAudioEngine}
           audioEngineStatus={audioEngineStatusLabel}
-          isMusicPlaying={isMusicPlaying}
-          musicTrackId={musicTrackId}
+          narratorVoiceId={narratorVoiceDraft}
+          multiSpeakerEnabled={multiSpeakerEnabledDraft}
+          voiceOptions={VOICES}
           onTransportToggle={transportToggle}
           onPrev={() => goToQueueIndex(activeQueueIndex - 1, isSpeechPlaying || isSpeechBuffering)}
           onNext={() => goToQueueIndex(activeQueueIndex + 1, isSpeechPlaying || isSpeechBuffering)}
-          onToggleMusic={() => setIsMusicPlaying((value) => !value)}
-          onMusicTrackChange={setMusicTrackId}
+          onGoHome={handleGoHome}
+          onOpenTools={handleOpenTools}
+          onOpenImport={() => toggleUtilityPanel('import')}
+          onOpenSettings={() => toggleUtilityPanel('settings')}
+          onOpenTranslator={() => toggleUtilityPanel('translator')}
+          onOpenDetected={() => toggleUtilityPanel('detected')}
+          onOpenCast={() => toggleUtilityPanel('cast')}
           onToggleNativeAudio={() => handleAudioEngineChange(activeAudioEngine === 'native_audio_dialog' ? 'tts_hd' : 'native_audio_dialog')}
-          onExport={() => void handleExport()}
-          onRefresh={() => {
-            const refreshTarget = selectedItem || sessionItem;
-            if (!refreshTarget) return;
-            void startSession(refreshTarget, { forceNew: true, autoPlay: true });
-          }}
+          onNarratorVoiceChange={setNarratorVoiceDraft}
+          onToggleMultiSpeaker={() => setMultiSpeakerEnabledDraft((value) => !value)}
+          onSavepoint={() => void handleSavepoint()}
           onClose={() => void handleCloseSession()}
-          onAutoAssignCast={handleAutoAssignCast}
-          canAutoAssignCast={multiSpeakerEnabledDraft && castSpeakers.length > 0}
-          isAutoAssigningCast={isAutoAssigningCast}
         />
         <audio ref={speechAudioRef} preload="auto" />
         <audio ref={musicAudioRef} preload="auto" />

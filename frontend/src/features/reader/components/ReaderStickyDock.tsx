@@ -1,10 +1,11 @@
 import React from 'react';
-import { ChevronLeft, ChevronRight, Loader2, Mic2, Music2, Pause, Play, Volume2 } from 'lucide-react';
-import { MUSIC_TRACKS } from '../../../../constants';
+import { ChevronLeft, ChevronRight, Home, Languages, Pause, Play, Save, Settings2, Sparkles, UploadCloud, Users, Volume2, Waves } from 'lucide-react';
+import type { VoiceOption, WorkspaceLayoutMode } from '../../../../types';
 import type { ReaderCatalogItem, ReaderSession } from '../../../../types';
 import type { PlaylistItem } from './readerTypes';
 
 interface ReaderPlayerDockProps {
+  layoutMode: WorkspaceLayoutMode;
   session: ReaderSession | null;
   selectedItem: ReaderCatalogItem | null;
   activeItem: PlaylistItem | null;
@@ -17,23 +18,28 @@ interface ReaderPlayerDockProps {
   billingLabel: string;
   audioEngine: 'tts_hd' | 'native_audio_dialog';
   audioEngineStatus: string;
-  isMusicPlaying: boolean;
-  musicTrackId: string;
+  narratorVoiceId: string;
+  multiSpeakerEnabled: boolean;
+  voiceOptions: VoiceOption[];
   onTransportToggle: () => void;
   onPrev: () => void;
   onNext: () => void;
-  onToggleMusic: () => void;
-  onMusicTrackChange: (value: string) => void;
+  onGoHome: () => void;
+  onOpenTools: () => void;
+  onOpenImport: () => void;
+  onOpenSettings: () => void;
+  onOpenTranslator: () => void;
+  onOpenDetected: () => void;
+  onOpenCast: () => void;
   onToggleNativeAudio: () => void;
-  onExport: () => void;
-  onRefresh: () => void;
+  onNarratorVoiceChange: (value: string) => void;
+  onToggleMultiSpeaker: () => void;
+  onSavepoint: () => void;
   onClose: () => void;
-  onAutoAssignCast: () => void;
-  canAutoAssignCast: boolean;
-  isAutoAssigningCast: boolean;
 }
 
 export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
+  layoutMode,
   session,
   selectedItem,
   activeItem,
@@ -46,105 +52,215 @@ export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
   billingLabel,
   audioEngine,
   audioEngineStatus,
-  isMusicPlaying,
-  musicTrackId,
+  narratorVoiceId,
+  multiSpeakerEnabled,
+  voiceOptions,
   onTransportToggle,
   onPrev,
   onNext,
-  onToggleMusic,
-  onMusicTrackChange,
+  onGoHome,
+  onOpenTools,
+  onOpenImport,
+  onOpenSettings,
+  onOpenTranslator,
+  onOpenDetected,
+  onOpenCast,
   onToggleNativeAudio,
-  onExport,
-  onRefresh,
+  onNarratorVoiceChange,
+  onToggleMultiSpeaker,
+  onSavepoint,
   onClose,
-  onAutoAssignCast,
-  canAutoAssignCast,
-  isAutoAssigningCast,
 }) => {
-  const currentTrack = MUSIC_TRACKS.find((track) => track.id === musicTrackId);
+  const title = activeItem?.title || session?.title || selectedItem?.title || 'Reader Dock';
+  const summary = activeItem?.text || session?.summary || selectedItem?.summary || 'Import a title or open a discovery item to begin reading.';
+  const queueLabel = playlistLength > 0 ? `${activeQueueIndex + 1}/${playlistLength}` : 'Idle';
+  const hasSession = Boolean(session);
+
+  if (layoutMode === 'phone') {
+    return (
+      <div className="vf-reader-dock vf-reader-dock--phone" data-testid="reader-sticky-dock">
+        <div className="vf-reader-dock__mini-main">
+          <button type="button" className="vf-reader-dock__nav" onClick={onGoHome} aria-label="Open Reader home">
+            <Home size={16} />
+          </button>
+          <button type="button" className="vf-reader-dock__nav" onClick={onPrev} disabled={activeQueueIndex <= 0} aria-label="Previous reader item">
+            <ChevronLeft size={16} />
+          </button>
+          <button
+            type="button"
+            className={`vf-reader-dock__transport ${isSpeechPlaying ? 'vf-reader-dock__transport--playing' : ''}${isSpeechBuffering ? ' vf-reader-dock__transport--buffering' : ''}`}
+            onClick={onTransportToggle}
+            disabled={!activeItem}
+            aria-label={isSpeechPlaying ? 'Pause reader audio' : 'Play reader audio'}
+          >
+            {isSpeechPlaying ? <Pause size={18} /> : <Play size={18} />}
+          </button>
+          <button type="button" className="vf-reader-dock__nav" onClick={onNext} disabled={!playlistLength || activeQueueIndex >= playlistLength - 1} aria-label="Next reader item">
+            <ChevronRight size={16} />
+          </button>
+          <div className="vf-reader-dock__mini-copy">
+            <strong>{title}</strong>
+            <span>{isSpeechBuffering ? 'Buffering audio' : `${queueLabel} | ${session?.warningActive ? `Unsaved cache ${warningCountdown}` : audioEngineStatus}`}</span>
+          </div>
+        </div>
+        <div className="vf-reader-dock__mini-tools">
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenImport}>
+            <UploadCloud size={13} />
+            Import
+          </button>
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenSettings}>
+            <Settings2 size={13} />
+            Settings
+          </button>
+          {hasSession ? (
+            <button type="button" className="vf-reader-dock__button" onClick={onOpenTranslator} disabled={!session}>
+              <Languages size={13} />
+              Translator
+            </button>
+          ) : null}
+          {hasSession ? (
+            <button type="button" className="vf-reader-dock__button" onClick={onOpenDetected} disabled={!session}>
+              <Sparkles size={13} />
+              AI Text
+            </button>
+          ) : null}
+          {hasSession && multiSpeakerEnabled ? (
+            <button type="button" className="vf-reader-dock__button" onClick={onOpenCast} disabled={!session}>
+              <Users size={13} />
+              Cast
+            </button>
+          ) : null}
+          <button type="button" className={`vf-reader-dock__button ${audioEngine === 'native_audio_dialog' ? 'vf-reader-dock__button--active' : ''}`} onClick={onToggleNativeAudio}>
+            <Waves size={13} />
+            Native {audioEngine === 'native_audio_dialog' ? 'On' : 'Off'}
+          </button>
+          {hasSession ? (
+            <button type="button" className="vf-reader-dock__button" onClick={onSavepoint} disabled={!session}>
+              <Save size={13} />
+              Save
+            </button>
+          ) : null}
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenTools} aria-label="Open Reader tools">
+            <Settings2 size={13} />
+            Tools
+          </button>
+        </div>
+        <div className="vf-reader-dock__progress">
+          <div className="vf-reader-dock__progress-fill" style={{ width: `${speechProgressPct}%` }} />
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="vf-reader__dock" data-testid="reader-sticky-dock">
-      <div className="vf-reader__dock-main">
-        <button
-          type="button"
-          className={`vf-reader__dock-play ${isSpeechPlaying ? 'vf-reader__dock-play--playing' : ''}${isSpeechBuffering ? ' vf-reader__dock-play--buffering' : ''}`}
-          onClick={onTransportToggle}
-          disabled={!activeItem}
-          aria-label={isSpeechPlaying ? 'Pause reader audio' : 'Play reader audio'}
-        >
-          {isSpeechBuffering && !isSpeechPlaying ? <Loader2 size={18} className="animate-spin" /> : isSpeechPlaying ? <Pause size={18} /> : <Play size={18} />}
-        </button>
+    <div className="vf-reader-dock" data-testid="reader-sticky-dock">
+      <div className="vf-reader-dock__main">
+        <div className="vf-reader-dock__transport-cluster">
+          <button type="button" className="vf-reader-dock__nav" onClick={onGoHome}>
+            <Home size={16} />
+          </button>
 
-        <div className="vf-reader__dock-copy">
-          <div className="vf-reader__eyebrow">
+          <button
+            type="button"
+            className={`vf-reader-dock__transport ${isSpeechPlaying ? 'vf-reader-dock__transport--playing' : ''}${isSpeechBuffering ? ' vf-reader-dock__transport--buffering' : ''}`}
+            onClick={onTransportToggle}
+            disabled={!activeItem}
+            aria-label={isSpeechPlaying ? 'Pause reader audio' : 'Play reader audio'}
+          >
+            {isSpeechPlaying ? <Pause size={18} /> : <Play size={18} />}
+          </button>
+
+          <button type="button" className="vf-reader-dock__nav" onClick={onPrev} disabled={activeQueueIndex <= 0}>
+            <ChevronLeft size={16} />
+          </button>
+          <button type="button" className="vf-reader-dock__nav" onClick={onNext} disabled={!playlistLength || activeQueueIndex >= playlistLength - 1}>
+            <ChevronRight size={16} />
+          </button>
+        </div>
+
+        <div className="vf-reader-dock__copy">
+          <div className="vf-reader-dock__eyebrow">
             <Volume2 size={13} />
-            Sticky Player
+            Reader Dock
           </div>
-          <div className="vf-reader__dock-title">
-            {activeItem?.title || session?.title || selectedItem?.title || 'No reader audio ready yet'}
+          <strong>{title}</strong>
+          <p>{summary}</p>
+          <div className="vf-reader-dock__progress">
+            <div className="vf-reader-dock__progress-fill" style={{ width: `${speechProgressPct}%` }} />
           </div>
-          <div className="vf-reader__dock-summary">
-            {isSpeechBuffering
-              ? 'Loading the next reader section...'
-              : activeItem?.text || session?.summary || selectedItem?.summary || 'Open a title and press Prepare & Play.'}
-          </div>
-          <div className="vf-reader__dock-progress">
-            <div className="vf-reader__dock-progress-fill" style={{ width: `${speechProgressPct}%` }} />
-          </div>
-          <div className="vf-reader__dock-meta">
-            {session?.warningActive
-              ? `Unsaved cache expires in ${warningCountdown}. Savepoint or export to preserve the session.`
-              : `${billingLabel}. ${currentTrack?.name ? `Ambience: ${currentTrack.name}.` : 'Select ambience from the player.'}`}
-          </div>
-          <div className="vf-reader__dock-engine">
-            <span className="vf-reader__pill vf-reader__pill--muted">
-              {audioEngine === 'native_audio_dialog' ? 'Native Audio ON' : 'Native Audio OFF'}
-            </span>
-            <span className="vf-reader__pill vf-reader__pill--muted">Status: {audioEngineStatus}</span>
+          <div className="vf-reader-dock__meta">
+            <span>{queueLabel}</span>
+            <span>{billingLabel}</span>
+            {session?.warningActive ? <span>Unsaved cache expires in {warningCountdown}</span> : <span>Status: {audioEngineStatus}</span>}
           </div>
         </div>
       </div>
 
-      <div className="vf-reader__dock-actions">
-        <button type="button" className="vf-reader__dock-btn" onClick={onPrev} disabled={activeQueueIndex <= 0}>
-          <ChevronLeft size={15} />
-          Prev
+      <div className="vf-reader-dock__controls">
+        <button type="button" className="vf-reader-dock__button" onClick={onOpenImport}>
+          <UploadCloud size={14} />
+          Import
         </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onNext} disabled={!playlistLength || activeQueueIndex >= playlistLength - 1}>
-          Next
-          <ChevronRight size={15} />
-        </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onToggleMusic}>
-          <Music2 size={15} />
-          {isMusicPlaying ? 'Ambience On' : 'Ambience'}
-        </button>
-        <label className="vf-reader__dock-select">
-          <span>Track</span>
-          <select value={musicTrackId} onChange={(event) => onMusicTrackChange(event.target.value)} className="vf-reader__select vf-reader__select--dock vf-theme-select">
-            {MUSIC_TRACKS.map((track) => (
-              <option key={track.id} value={track.id}>
-                {track.name}
+
+        <label className="vf-reader-dock__select">
+          <span>Single voice</span>
+          <select value={narratorVoiceId} onChange={(event) => onNarratorVoiceChange(event.target.value)}>
+            {voiceOptions.map((voice) => (
+              <option key={voice.id} value={voice.id}>
+                {voice.name}
               </option>
             ))}
           </select>
         </label>
-        <button type="button" className="vf-reader__dock-btn" onClick={onToggleNativeAudio} disabled={!session}>
-          <Mic2 size={15} />
-          Native Audio: {audioEngine === 'native_audio_dialog' ? 'On' : 'Off'}
+
+        <button type="button" className={`vf-reader-dock__button ${multiSpeakerEnabled ? 'vf-reader-dock__button--active' : ''}`} onClick={onToggleMultiSpeaker}>
+          <Users size={14} />
+          Multi Speaker {multiSpeakerEnabled ? 'On' : 'Off'}
         </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onExport}>
-          Export
+
+        {hasSession && multiSpeakerEnabled ? (
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenCast} disabled={!session}>
+            <Users size={14} />
+            Cast & Crew
+          </button>
+        ) : null}
+
+        {hasSession ? (
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenTranslator} disabled={!session}>
+            <Languages size={14} />
+            Translator
+          </button>
+        ) : null}
+
+        {hasSession ? (
+          <button type="button" className="vf-reader-dock__button" onClick={onOpenDetected} disabled={!session}>
+            <Sparkles size={14} />
+            AI Text
+          </button>
+        ) : null}
+
+        <button type="button" className="vf-reader-dock__button" onClick={onOpenSettings}>
+          <Settings2 size={14} />
+          Settings
         </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onRefresh}>
-          Refresh
+
+        <button type="button" className={`vf-reader-dock__button ${audioEngine === 'native_audio_dialog' ? 'vf-reader-dock__button--active' : ''}`} onClick={onToggleNativeAudio}>
+          <Waves size={14} />
+          Native {audioEngine === 'native_audio_dialog' ? 'On' : 'Off'}
         </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onClose}>
-          Close
-        </button>
-        <button type="button" className="vf-reader__dock-btn" onClick={onAutoAssignCast} disabled={!canAutoAssignCast || isAutoAssigningCast}>
-          AI Auto
-        </button>
+
+        {hasSession ? (
+          <button type="button" className="vf-reader-dock__button" onClick={onSavepoint} disabled={!session}>
+            <Save size={14} />
+            Save
+          </button>
+        ) : null}
+
+        {hasSession ? (
+          <button type="button" className="vf-reader-dock__button vf-reader-dock__button--danger" onClick={onClose} disabled={!session}>
+            Close
+          </button>
+        ) : null}
       </div>
     </div>
   );

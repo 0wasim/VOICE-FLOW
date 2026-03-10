@@ -6,4 +6,14 @@ describe('workspace tabs reader contract', () => {
     const tabs = buildWorkspaceTabs(false);
     expect(tabs.some((item) => item.id === WorkspaceTab.READER && item.label === 'Reader')).toBe(true);
   });
+
+  it('includes the Lab tab immediately after Studio', () => {
+    const tabs = buildWorkspaceTabs(false);
+    const studioIndex = tabs.findIndex((item) => item.id === WorkspaceTab.STUDIO);
+    const labIndex = tabs.findIndex((item) => item.id === WorkspaceTab.LAB);
+
+    expect(labIndex).toBeGreaterThanOrEqual(0);
+    expect(labIndex).toBe(studioIndex + 1);
+    expect(tabs[labIndex]?.label).toBe('Lab');
+  });
 });

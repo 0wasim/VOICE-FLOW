@@ -264,3 +264,55 @@ export interface CreateDubbingJobV2Response {
   ok: boolean;
   job_id: string;
 }
+
+export interface LabRuntimeDefaultsResponse {
+  ok: boolean;
+  defaults: {
+    browserAccelerationDefault: 'webgpu_preferred' | 'cpu_only';
+    backendHardwareDefault: 'gpu_preferred' | 'cpu_only';
+    separatorBackendDefault: 'gpu_preferred' | 'cpu_only';
+    labPerformanceMode: 'conservative' | 'balanced';
+    exportStrategyDefault: 'browser_first';
+    allowUserOverride: boolean;
+    updatedAt?: string;
+    updatedBy?: string;
+  };
+}
+
+export interface LabSeparationJobStatusResponse {
+  ok: boolean;
+  job: {
+    id: string;
+    status: 'queued' | 'running' | 'completed' | 'failed';
+    progress: number;
+    message: string;
+    error?: string | null;
+    queueDepthAtSubmit?: number;
+    backendMode?: 'gpu_preferred' | 'cpu_only' | null;
+    modelName?: string | null;
+    createdAt?: string;
+    updatedAt?: string;
+    startedAt?: string | null;
+    finishedAt?: string | null;
+    artifacts?: Record<string, { stemKind: string; ready: boolean; downloadUrl: string }>;
+  };
+}
+
+export interface LabExportJobStatusResponse {
+  ok: boolean;
+  job: {
+    id: string;
+    status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+    progress: number;
+    message: string;
+    format: 'webm' | 'mp4' | 'wav';
+    queueDepthAtSubmit?: number;
+    backendMode?: 'gpu_preferred' | 'cpu_only' | null;
+    createdAt?: string;
+    updatedAt?: string;
+    startedAt?: string | null;
+    finishedAt?: string | null;
+    artifactUrl?: string | null;
+    error?: string | null;
+  };
+}

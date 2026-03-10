@@ -57,6 +57,12 @@ import {
   pickNovelRootFolder,
   syncNovelProjectToFolder,
 } from '../services/novelLocalFsService';
+import {
+  persistNovelWorkspaceMeta,
+  readNovelWorkspaceMeta,
+  readNovelWorkspaceSnapshot,
+  writeNovelWorkspaceSnapshot,
+} from '../src/features/novel/services/localSnapshotStorage';
 
 type ToastKind = 'success' | 'error' | 'info';
 type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error';
@@ -105,7 +111,6 @@ const LOCAL_NOVEL_STORAGE_KEYS = [
   'vf_novel_workspace_v1',
   'vf_novel_workspace',
 ];
-const ACTIVE_LOCAL_NOVEL_STORAGE_KEY = LOCAL_NOVEL_STORAGE_KEYS[0] ?? 'vf_novel_workspace_v3';
 
 const chapterSort = (a: NovelChapter, b: NovelChapter): number => a.index - b.index || a.name.localeCompare(b.name);
 const collapseWhitespace = (value: string): string => value.replace(/\s+/g, ' ').trim();
@@ -236,27 +241,53 @@ const parseLocalSnapshot = (raw: string | null): LocalNovelWorkspaceSnapshot | n
   }
 };
 
-const readLocalSnapshot = (): LocalNovelWorkspaceSnapshot => {
-  for (const key of LOCAL_NOVEL_STORAGE_KEYS) {
-    const parsed = parseLocalSnapshot(window.localStorage.getItem(key));
-    if (parsed) return parsed;
-  }
+const createEmptyLocalSnapshot = (): LocalNovelWorkspaceSnapshot => ({
+  version: 4,
+  projects: [],
+  chaptersByProjectId: {},
+  selectedProjectId: '',
+  selectedChapterId: '',
+  memoryLedgerByProjectId: {},
+  adaptationStateByProjectId: {},
+  chapterSummariesByProjectId: {},
+  chapterVersionsByProjectId: {},
+});
+
+const applyWorkspaceMetaSelection = (snapshot: LocalNovelWorkspaceSnapshot): LocalNovelWorkspaceSnapshot => {
+  const meta = readNovelWorkspaceMeta();
+  if (!meta) return snapshot;
+  const nextProjectId = String(meta.selectedProjectId || '').trim();
+  const resolvedProjectId = nextProjectId && snapshot.projects.some((project) => project.id === nextProjectId)
+    ? nextProjectId
+    : snapshot.selectedProjectId;
+  const projectChapters = snapshot.chaptersByProjectId[resolvedProjectId] || [];
+  const nextChapterId = String(meta.selectedChapterId || '').trim();
+  const resolvedChapterId = nextChapterId && projectChapters.some((chapter) => chapter.id === nextChapterId)
+    ? nextChapterId
+    : snapshot.selectedChapterId;
   return {
-    version: 4,
-    projects: [],
-    chaptersByProjectId: {},
-    selectedProjectId: '',
-    selectedChapterId: '',
-    memoryLedgerByProjectId: {},
-    adaptationStateByProjectId: {},
-    chapterSummariesByProjectId: {},
-    chapterVersionsByProjectId: {},
+    ...snapshot,
+    selectedProjectId: resolvedProjectId,
+    selectedChapterId: resolvedChapterId,
   };
 };
 
-const writeLocalSnapshot = (snapshot: LocalNovelWorkspaceSnapshot): void => {
+const readLocalSnapshot = async (): Promise<LocalNovelWorkspaceSnapshot> => {
+  const snapshot = await readNovelWorkspaceSnapshot<LocalNovelWorkspaceSnapshot>({
+    legacyKeys: LOCAL_NOVEL_STORAGE_KEYS,
+    parseLegacy: parseLocalSnapshot,
+    createEmpty: createEmptyLocalSnapshot,
+  });
+  return applyWorkspaceMetaSelection(snapshot);
+};
+
+const writeLocalSnapshot = async (snapshot: LocalNovelWorkspaceSnapshot): Promise<void> => {
   try {
-    window.localStorage.setItem(ACTIVE_LOCAL_NOVEL_STORAGE_KEY, JSON.stringify(snapshot));
+    await writeNovelWorkspaceSnapshot(snapshot);
+    persistNovelWorkspaceMeta({
+      selectedProjectId: snapshot.selectedProjectId,
+      selectedChapterId: snapshot.selectedChapterId,
+    });
   } catch (error) {
     // Ignore local persistence failures (quota/private mode) so editor interactions keep working.
     console.warn('Failed to persist local novel snapshot.', error);
@@ -458,16 +489,23 @@ export const NovelWorkspaceV2: React.FC<NovelWorkspaceV2Props> = ({ settings, me
   }, []);
 
   useEffect(() => {
-    const snapshot = readLocalSnapshot();
-    setProjects(snapshot.projects);
-    setChaptersByProjectId(snapshot.chaptersByProjectId);
-    setMemoryLedgerByProjectId(snapshot.memoryLedgerByProjectId);
-    setAdaptationStateByProjectId(snapshot.adaptationStateByProjectId);
-    setChapterSummariesByProjectId(snapshot.chapterSummariesByProjectId || {});
-    setChapterVersionsByProjectId(snapshot.chapterVersionsByProjectId || {});
-    setSelectedProjectId(snapshot.selectedProjectId);
-    setSelectedChapterId(snapshot.selectedChapterId);
-    setIsHydratingLocal(false);
+    let active = true;
+    void (async () => {
+      const snapshot = await readLocalSnapshot();
+      if (!active) return;
+      setProjects(snapshot.projects);
+      setChaptersByProjectId(snapshot.chaptersByProjectId);
+      setMemoryLedgerByProjectId(snapshot.memoryLedgerByProjectId);
+      setAdaptationStateByProjectId(snapshot.adaptationStateByProjectId);
+      setChapterSummariesByProjectId(snapshot.chapterSummariesByProjectId || {});
+      setChapterVersionsByProjectId(snapshot.chapterVersionsByProjectId || {});
+      setSelectedProjectId(snapshot.selectedProjectId);
+      setSelectedChapterId(snapshot.selectedChapterId);
+      setIsHydratingLocal(false);
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
   useEffect(() => { void refreshDriveSession(); }, [refreshDriveSession]);
   useEffect(() => {
@@ -598,7 +636,7 @@ export const NovelWorkspaceV2: React.FC<NovelWorkspaceV2Props> = ({ settings, me
 
   useEffect(() => {
     if (isHydratingLocal) return;
-    writeLocalSnapshot({
+    void writeLocalSnapshot({
       version: 4,
       projects,
       chaptersByProjectId,

@@ -2,6 +2,36 @@ import { expect, test } from '@playwright/test';
 
 const WAV_BASE64 = 'UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
 
+const buildLabWavBuffer = (durationMs = 420): Buffer => {
+  const sampleRate = 22050;
+  const channelCount = 1;
+  const bytesPerSample = 2;
+  const frameCount = Math.max(1, Math.round((sampleRate * durationMs) / 1000));
+  const dataSize = frameCount * channelCount * bytesPerSample;
+  const buffer = Buffer.alloc(44 + dataSize);
+
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write('WAVE', 8);
+  buffer.write('fmt ', 12);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(channelCount, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * channelCount * bytesPerSample, 28);
+  buffer.writeUInt16LE(channelCount * bytesPerSample, 32);
+  buffer.writeUInt16LE(bytesPerSample * 8, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(dataSize, 40);
+
+  for (let index = 0; index < frameCount; index += 1) {
+    const sample = Math.round(Math.sin(index / 14) * 10000);
+    buffer.writeInt16LE(sample, 44 + (index * bytesPerSample));
+  }
+
+  return buffer;
+};
+
 const buildReaderItem = (overrides: Record<string, unknown> = {}) => ({
   id: 'item-1',
   title: 'Orbit Reader',
@@ -533,6 +563,15 @@ async function stubReaderRecoveryFlow(page: Parameters<typeof test>[0]['page']) 
   );
 }
 
+async function importLabAudio(page: Parameters<typeof test>[0]['page'], fileName = 'lab-demo.wav') {
+  const audioInput = page.locator('input[type="file"][accept*="audio"]').first();
+  await audioInput.setInputFiles({
+    name: fileName,
+    mimeType: 'audio/wav',
+    buffer: buildLabWavBuffer(),
+  });
+}
+
 test('boots application shell', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#root')).toBeVisible();
@@ -596,52 +635,58 @@ test.describe('reader smoke', () => {
   test.describe.configure({ mode: 'serial' });
 
   for (const theme of ['light', 'dark'] as const) {
-    test(`reader browse home renders in ${theme} mode and opens inline panels`, async ({ page }) => {
+    test(`reader browse home renders in ${theme} mode and opens the production tray`, async ({ page }, testInfo) => {
       await setTheme(page, theme);
       await stubReaderApi(page);
       await page.goto('/?vf-screen=main&vf-tab=READER');
 
-      await expect(page.getByRole('button', { name: 'Open Reader tools' })).toBeVisible();
-      await expect(page.getByRole('button', { name: 'Open Reader audit' })).toBeVisible();
+      await expect(page.getByTestId('reader-browse-home')).toBeVisible();
+      await expect(page.getByRole('button', { name: /Import to player/i })).toBeVisible();
+      await page.getByRole('button', { name: /Import to player/i }).first().click();
+      await expect(page.getByTestId('reader-utility-tray')).toBeVisible();
+      await expect(page.getByRole('tab', { name: 'Import' })).toHaveAttribute('aria-selected', 'true');
 
-      await page.getByRole('button', { name: 'Open Reader tools' }).click();
-      await expect(page.getByTestId('reader-tools-panel')).toBeVisible();
-      await page.getByRole('button', { name: 'Open Reader audit' }).click();
-      await expect(page.getByTestId('reader-audit-panel')).toBeVisible();
+      if (testInfo.project.name === 'chromium-mobile') {
+        await expect(page.getByRole('button', { name: 'Open Reader tools' })).toBeVisible();
+      }
     });
   }
 
-  test('reader active session shows playback stage with dock pinned', async ({ page }) => {
+  test('reader active session shows playback stage with dock pinned', async ({ page }, testInfo) => {
     await setTheme(page, 'dark');
     await stubReaderApi(page, { activeSession: true });
     await page.goto('/?vf-screen=main&vf-tab=READER');
     await expect(page.getByRole('button', { name: 'Continue Reading' }).first()).toBeVisible();
     await page.getByRole('button', { name: 'Continue Reading' }).first().click();
 
-    await expect(page.getByRole('heading', { name: 'Playback timeline' })).toBeVisible();
+    await expect(page.getByTestId('reader-playback-stage')).toBeVisible();
     await expect(page.getByTestId('reader-sticky-dock')).toBeVisible();
-    await page.getByRole('button', { name: 'Open Reader library panel' }).click();
-    await expect(page.getByTestId('reader-library-panel')).toBeVisible();
+    if (testInfo.project.name === 'chromium-mobile') {
+      await page.getByRole('button', { name: 'Open Reader tools' }).click();
+    } else {
+      await page.getByRole('button', { name: 'Settings' }).click();
+    }
+    await expect(page.getByTestId('reader-utility-tray')).toBeVisible();
+    await expect(page.getByRole('tab', { name: 'Settings' })).toHaveAttribute('aria-selected', 'true');
   });
 
   test('reader fresh prepare enters playback immediately and switches hydrated assets to cached URLs', async ({ page }) => {
     await setTheme(page, 'light');
     await stubReaderPrepareFlow(page);
     await page.goto('/?vf-screen=main&vf-tab=READER');
-    await expect(page.getByRole('button', { name: 'Open Reader tools' })).toBeVisible();
+    await expect(page.getByTestId('reader-browse-home')).toBeVisible();
 
     const initialCounters = await page.evaluate(() => (window as typeof window & { __readerCounters?: { ack: number; library: number } }).__readerCounters);
     expect(initialCounters?.ack).toBe(1);
     expect(initialCounters?.library).toBe(1);
 
     const prepareStartedAt = Date.now();
-    await page.getByRole('button', { name: 'Prepare' }).first().click();
+    await page.getByRole('button', { name: /Open In Manga Player/i }).first().click();
     await expect(page.getByTestId('reader-playback-stage')).toBeVisible({ timeout: 2000 });
     expect(Date.now() - prepareStartedAt).toBeLessThan(2000);
 
-    await expect(page.locator('.vf-reader__prep-banner p')).toHaveText(/Hydrating remote comic pages/i);
-    await expect(page.getByText('1/3 prepared')).toBeVisible();
-    await expect(page.locator('.vf-reader__webtoon-image').first()).toHaveAttribute('src', /\/reader\/assets\//);
+    await expect(page.getByText('Hydrated panel 1')).toBeVisible();
+    await expect(page.getByRole('img', { name: 'Panel 1' })).toHaveAttribute('src', /\/reader\/assets\//);
   });
 
   test('reader stale session 404 exits playback once and returns to browse with recovery toast', async ({ page }) => {
@@ -652,7 +697,7 @@ test.describe('reader smoke', () => {
     await page.getByRole('button', { name: 'Continue Reading' }).first().click();
 
     await expect(page.getByText('Reader session expired after server restart.')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Open Reader tools' })).toBeVisible();
+    await expect(page.getByTestId('reader-browse-home')).toBeVisible();
 
     const pollCountAfterRecovery = await page.evaluate(
       () => (window as typeof window & { __readerRecoveryCounters?: { session: number } }).__readerRecoveryCounters?.session || 0
@@ -662,5 +707,31 @@ test.describe('reader smoke', () => {
       () => (window as typeof window & { __readerRecoveryCounters?: { session: number } }).__readerRecoveryCounters?.session || 0
     );
     expect(finalPollCount).toBe(pollCountAfterRecovery);
+  });
+});
+
+test.describe('lab smoke', () => {
+  test('lab shell supports responsive audio import and inspector flows', async ({ page }, testInfo) => {
+    await page.goto('/?vf-screen=main&vf-tab=LAB');
+    await expect(page.getByTestId('lab-shell')).toBeVisible();
+    await expect(page.getByText('Editor shell with browser-first orchestration')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Export WebM' }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Queue MP4' }).first()).toBeVisible();
+
+    await importLabAudio(page);
+
+    if (testInfo.project.name === 'chromium-mobile') {
+      await expect(page.getByRole('button', { name: /lab-demo\.wav/i }).last()).toBeVisible();
+    } else {
+      await expect(page.getByRole('button', { name: /lab-demo\.wav.*audio/i }).first()).toBeVisible();
+    }
+    await expect(page.getByText(/1 clips \| 1 audio \| 0 video/i)).toBeVisible();
+    await expect(page.getByTestId('lab-timeline-scroll')).toBeVisible();
+
+    if (testInfo.project.name === 'chromium-mobile') {
+      await expect(page.getByTestId('lab-mobile-inspector')).toBeVisible();
+    } else {
+      await expect(page.getByText('Inspector').last()).toBeVisible();
+    }
   });
 });

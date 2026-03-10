@@ -32,6 +32,7 @@ import {
   fetchAdminRbacUsers,
   fetchAdminTtsGatewayStatus,
   fetchAdminTtsQueueMetrics,
+  fetchAdminLabRuntimeDefaults,
   fetchAlertDestinations,
   fetchAlertEvents,
   fetchAlertPolicies,
@@ -65,6 +66,7 @@ import {
   fetchOpsGuardianStatus,
   type OpsGuardianApprovalsPayload,
   type OpsGuardianStatusPayload,
+  type AdminLabRuntimeDefaults,
   fetchSchedulerRuns,
   fetchSchedulerTasks,
   createSchedulerTask,
@@ -74,6 +76,7 @@ import {
   type ScheduledTaskRun,
   verifyAdminSessionUnlock,
   verifyAdminAuditChain,
+  updateAdminLabRuntimeDefaults,
 } from '../services/adminService';
 import { sanitizeUiText } from '../src/shared/ui/terminology';
 import {
@@ -267,6 +270,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [opsApprovals, setOpsApprovals] = useState<OpsGuardianApprovalsPayload | null>(null);
   const [opsGateway, setOpsGateway] = useState<Record<string, unknown> | null>(null);
   const [opsQueue, setOpsQueue] = useState<Record<string, unknown> | null>(null);
+  const [labRuntimeDefaults, setLabRuntimeDefaults] = useState<AdminLabRuntimeDefaults | null>(null);
   const [isLoadingOps, setIsLoadingOps] = useState(false);
 
   const [alertPolicies, setAlertPolicies] = useState<AlertPolicy[]>([]);
@@ -387,31 +391,55 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const reloadOpsSafely = async () => {
     setIsLoadingOps(true);
     try {
-      const [usage, guardian, approvals, gateway, queue] = await Promise.allSettled([
+      const [usage, guardian, approvals, gateway, queue, labRuntime] = await Promise.allSettled([
         fetchAdminIntegrationsUsage(mediaBackendUrl),
         fetchOpsGuardianStatus(mediaBackendUrl, true),
         fetchOpsGuardianApprovals(mediaBackendUrl, 'pending'),
         fetchAdminTtsGatewayStatus(mediaBackendUrl),
         fetchAdminTtsQueueMetrics(mediaBackendUrl),
+        fetchAdminLabRuntimeDefaults(mediaBackendUrl),
       ]);
       if (usage.status === 'fulfilled') setOpsUsage(usage.value as unknown as Record<string, unknown>);
       if (guardian.status === 'fulfilled') setOpsGuardian(guardian.value);
       if (approvals.status === 'fulfilled') setOpsApprovals(approvals.value);
       if (gateway.status === 'fulfilled') setOpsGateway(gateway.value as Record<string, unknown>);
       if (queue.status === 'fulfilled') setOpsQueue(queue.value as Record<string, unknown>);
-      const failures = [usage, guardian, approvals, gateway, queue].filter(
+      if (labRuntime.status === 'fulfilled') setLabRuntimeDefaults(labRuntime.value);
+      const failures = [usage, guardian, approvals, gateway, queue, labRuntime].filter(
         (result) => result.status === 'rejected'
       ) as PromiseRejectedResult[];
       if (failures.length > 0) {
-        const fallback = failures.length === 5
+        const fallback = failures.length === 6
           ? 'Failed to load ops telemetry.'
-          : `Some ops telemetry endpoints failed (${failures.length}/5).`;
+          : `Some ops telemetry endpoints failed (${failures.length}/6).`;
         notifyError(failures[0]?.reason, fallback);
       }
     } catch (error: unknown) {
       notifyError(error, 'Failed to load ops telemetry.');
     } finally {
       setIsLoadingOps(false);
+    }
+  };
+
+  const handleSaveLabRuntimeDefaults = async (patch: Partial<AdminLabRuntimeDefaults>) => {
+    if (!canOpsMutate) {
+      onToast('Missing ops.mutate permission.', 'info');
+      return;
+    }
+    try {
+      await withSaving('lab_runtime_defaults', async () => {
+        const nextDefaults = await updateAdminLabRuntimeDefaults(
+          {
+            ...(labRuntimeDefaults || {}),
+            ...patch,
+          },
+          mediaBackendUrl
+        );
+        setLabRuntimeDefaults(nextDefaults);
+        onToast('Lab runtime defaults updated.', 'success');
+      });
+    } catch (error: unknown) {
+      notifyError(error, 'Failed to update Lab runtime defaults.');
     }
   };
 
@@ -2363,6 +2391,77 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <div className="rounded-xl border border-gray-100 bg-gray-50 p-3"><div className="text-gray-500">Pending approvals</div><div className="text-lg font-bold text-gray-900">{asNumber(opsApprovals?.count || opsGuardian?.pendingApprovalCount).toLocaleString()}</div></div>
                 </div>
                 <div className="rounded-xl border border-gray-100 bg-gray-50 p-3"><div className="mb-1 font-semibold text-gray-800">Daily reset</div><div>Last run: <strong>{lastRun?.ranAt ? formatDate(lastRun.ranAt) : 'Never'}</strong></div><div>Dry run users: <strong>{asNumber(lastDailyDryRun?.usersAffected).toLocaleString()}</strong></div>{canOpsMutate && <div className="mt-2 flex gap-2"><button onClick={() => { void handleDryRunDailyReset(); }} className="rounded border border-gray-200 px-2 py-1 text-[10px] font-semibold text-gray-700">{isDryRunningDailyReset ? 'Running...' : 'Dry Run'}</button><button onClick={() => { void handleExecuteDailyReset(); }} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] font-semibold text-red-700">{isExecutingDailyReset ? 'Running...' : 'Reset Daily'}</button></div>}</div>
+                <div className="rounded-xl border border-gray-100 bg-gray-50 p-3">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <div className="font-semibold text-gray-800">Lab runtime defaults</div>
+                    <div className="text-[10px] text-gray-500">{labRuntimeDefaults?.updatedAt ? formatDate(labRuntimeDefaults.updatedAt) : 'system defaults'}</div>
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <label className="grid gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Browser acceleration</span>
+                      <select
+                        value={labRuntimeDefaults?.browserAccelerationDefault || 'webgpu_preferred'}
+                        onChange={(event) => { void handleSaveLabRuntimeDefaults({ browserAccelerationDefault: event.target.value as AdminLabRuntimeDefaults['browserAccelerationDefault'] }); }}
+                        disabled={!canOpsMutate}
+                        className="h-8 rounded border border-gray-200 px-2 text-xs"
+                      >
+                        <option value="webgpu_preferred">WebGPU preferred</option>
+                        <option value="cpu_only">CPU only</option>
+                      </select>
+                    </label>
+                    <label className="grid gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Backend hardware</span>
+                      <select
+                        value={labRuntimeDefaults?.backendHardwareDefault || 'gpu_preferred'}
+                        onChange={(event) => { void handleSaveLabRuntimeDefaults({ backendHardwareDefault: event.target.value as AdminLabRuntimeDefaults['backendHardwareDefault'] }); }}
+                        disabled={!canOpsMutate}
+                        className="h-8 rounded border border-gray-200 px-2 text-xs"
+                      >
+                        <option value="gpu_preferred">GPU preferred</option>
+                        <option value="cpu_only">CPU only</option>
+                      </select>
+                    </label>
+                    <label className="grid gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Separator backend</span>
+                      <select
+                        value={labRuntimeDefaults?.separatorBackendDefault || 'gpu_preferred'}
+                        onChange={(event) => { void handleSaveLabRuntimeDefaults({ separatorBackendDefault: event.target.value as AdminLabRuntimeDefaults['separatorBackendDefault'] }); }}
+                        disabled={!canOpsMutate}
+                        className="h-8 rounded border border-gray-200 px-2 text-xs"
+                      >
+                        <option value="gpu_preferred">GPU preferred</option>
+                        <option value="cpu_only">CPU only</option>
+                      </select>
+                    </label>
+                    <label className="grid gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Lab performance mode</span>
+                      <select
+                        value={labRuntimeDefaults?.labPerformanceMode || 'conservative'}
+                        onChange={(event) => { void handleSaveLabRuntimeDefaults({ labPerformanceMode: event.target.value as AdminLabRuntimeDefaults['labPerformanceMode'] }); }}
+                        disabled={!canOpsMutate}
+                        className="h-8 rounded border border-gray-200 px-2 text-xs"
+                      >
+                        <option value="conservative">Conservative</option>
+                        <option value="balanced">Balanced</option>
+                      </select>
+                    </label>
+                    <label className="grid gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">Export strategy</span>
+                      <select
+                        value={labRuntimeDefaults?.exportStrategyDefault || 'browser_first'}
+                        onChange={(event) => { void handleSaveLabRuntimeDefaults({ exportStrategyDefault: event.target.value as AdminLabRuntimeDefaults['exportStrategyDefault'] }); }}
+                        disabled={!canOpsMutate}
+                        className="h-8 rounded border border-gray-200 px-2 text-xs"
+                      >
+                        <option value="browser_first">Browser first</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between rounded border border-dashed border-gray-200 bg-white px-3 py-2 text-[11px] text-gray-600">
+                    <span>User override</span>
+                    <strong>{labRuntimeDefaults?.allowUserOverride ? 'Enabled' : 'Disabled'}</strong>
+                  </div>
+                </div>
               </>
             )}
           </div>

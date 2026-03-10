@@ -225,14 +225,22 @@ export const deleteReaderSession = async (backendBaseUrl: string, sessionId: str
 export const getReaderTtsJobAudio = async (
   backendBaseUrl: string,
   jobId: string
-): Promise<{ status: string; audioBase64?: string; mediaType?: string }> => {
+): Promise<{ status: string; audioBase64?: string; mediaType?: string; blob?: Blob }> => {
   const payload = await readerFetchJson<{
     status: string;
     result?: { audioBase64?: string; mediaType?: string };
   }>(resolveApiUrl(`/tts/jobs/${encodeURIComponent(jobId)}?includeResult=true`, backendBaseUrl));
-  const result: { status: string; audioBase64?: string; mediaType?: string } = {
+  const result: { status: string; audioBase64?: string; mediaType?: string; blob?: Blob } = {
     status: payload.status,
   };
+  if (payload.status === 'completed') {
+    const audioResponse = await authFetch(resolveApiUrl(`/tts/jobs/${encodeURIComponent(jobId)}/audio`, backendBaseUrl));
+    if (audioResponse.ok) {
+      result.blob = await audioResponse.blob();
+      result.mediaType = audioResponse.headers.get('content-type') || payload.result?.mediaType || 'audio/wav';
+      return result;
+    }
+  }
   if (payload.result?.audioBase64) result.audioBase64 = payload.result.audioBase64;
   if (payload.result?.mediaType) result.mediaType = payload.result.mediaType;
   return result;

@@ -129,15 +129,22 @@ import { buildStudioQueueBlobUrl, mergeStudioQueueAudioBlobs } from '../services
 import { buildSentenceAlignedCharWindows } from '../services/ttsLongTextService';
 import { pollTtsGatewayJobForAudio } from '../services/ttsGatewayJobService';
 
-const AdminTabContent = lazy(async () =>
-  import('../src/features/admin/components/AdminTabContent').then((module) => ({ default: module.AdminTabContent }))
-);
-const NovelTabContent = lazy(async () =>
-  import('../src/features/novel/components/NovelTabContent').then((module) => ({ default: module.NovelTabContent }))
-);
-const ReaderTabContent = lazy(async () =>
-  import('../src/features/reader/components/ReaderTabContent').then((module) => ({ default: module.ReaderTabContent }))
-);
+const loadAdminTabContent = () => import('../src/features/admin/components/AdminTabContent');
+const loadNovelTabContent = () => import('../src/features/novel/components/NovelTabContent');
+const loadLabTabContent = () => import('../src/features/lab/components/LabTabContent');
+const loadReaderTabContent = () => import('../src/features/reader/components/ReaderTabContent');
+
+const AdminTabContent = lazy(async () => loadAdminTabContent().then((module) => ({ default: module.AdminTabContent })));
+const NovelTabContent = lazy(async () => loadNovelTabContent().then((module) => ({ default: module.NovelTabContent })));
+const LabTabContent = lazy(async () => loadLabTabContent().then((module) => ({ default: module.default })));
+const ReaderTabContent = lazy(async () => loadReaderTabContent().then((module) => ({ default: module.ReaderTabContent })));
+
+const TAB_PRELOADERS: Partial<Record<Tab, () => Promise<unknown>>> = {
+  [Tab.ADMIN]: loadAdminTabContent,
+  [Tab.NOVEL]: loadNovelTabContent,
+  [Tab.LAB]: loadLabTabContent,
+  [Tab.READER]: loadReaderTabContent,
+};
 
 interface MainAppProps {
   setScreen: (screen: AppScreen) => void;
@@ -5623,8 +5630,8 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   };
   const activeTabLabel = activeTab === Tab.STUDIO
     ? 'Studio'
-    : false
-      ? 'Video Dub'
+    : activeTab === Tab.LAB
+      ? 'Lab'
       : activeTab === Tab.CHARACTERS
         ? 'Characters'
         : activeTab === Tab.NOVEL
@@ -5638,6 +5645,8 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
               : 'Studio';
   const contentMaxWidthClass = activeTab === Tab.STUDIO
     ? 'max-w-[1140px]'
+    : activeTab === Tab.LAB
+      ? 'max-w-[1480px]'
     : activeTab === Tab.READER
       ? 'max-w-[1360px]'
       : 'max-w-5xl';
@@ -5653,6 +5662,25 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       if (!activeTabExists) {
           setActiveTab(Tab.STUDIO);
       }
+  }, [activeTab, workspaceTabs]);
+  useEffect(() => {
+      const preloadActive = TAB_PRELOADERS[activeTab];
+      if (preloadActive) {
+          void preloadActive();
+      }
+      const activeIndex = workspaceTabs.findIndex((item) => item.id === activeTab);
+      const nextTab = activeIndex >= 0 ? workspaceTabs[activeIndex + 1]?.id : undefined;
+      const preloadNext = nextTab ? TAB_PRELOADERS[nextTab] : undefined;
+      if (!preloadNext) return undefined;
+      const win = typeof window !== 'undefined'
+        ? window as Window & { requestIdleCallback?: (callback: IdleRequestCallback) => number; cancelIdleCallback?: (id: number) => void }
+        : undefined;
+      if (win?.requestIdleCallback) {
+          const idleId = win.requestIdleCallback(() => { void preloadNext(); });
+          return () => win.cancelIdleCallback?.(idleId);
+      }
+      const timeoutId = window.setTimeout(() => { void preloadNext(); }, 300);
+      return () => window.clearTimeout(timeoutId);
   }, [activeTab, workspaceTabs]);
   const isGuestSession =
     !user.email ||
@@ -7673,6 +7701,15 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                               setActiveTab(Tab.STUDIO);
                               showToast("Sent to Studio for Audio Generation", "success");
                           }}
+                      />
+                    </Suspense>
+                )}
+
+                {activeTab === Tab.LAB && (
+                    <Suspense fallback={<SectionCard className="rounded-3xl p-6 text-sm">Loading Lab...</SectionCard>}>
+                      <LabTabContent
+                          resolvedTheme={resolvedTheme}
+                          onToast={showToast}
                       />
                     </Suspense>
                 )}

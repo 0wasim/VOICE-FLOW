@@ -1,6 +1,7 @@
 import { GoogleGenAI, Modality } from "@google/genai";
 import { GenerationSettings, RemoteSpeaker, ClonedVoice, CharacterProfile, VoiceOption, VoiceSampleAnalysis } from "../types";
 import { VOICES, LANGUAGES, SFX_LIBRARY, OPENAI_VOICES, F5_VOICES, KOKORO_VOICES } from "../constants";
+import { getSharedAudioContext } from "../src/shared/audio/audioContext";
 import { createSynthesisTraceId, normalizeSynthesisRequest } from "./synthesisContractService";
 import { extractEmotionAndCrewTags, normalizeEmotionTag } from "./emotionTagRules";
 import { authFetch } from "./authHttpClient";
@@ -408,26 +409,13 @@ const VALID_VOICE_NAMES = [
   "vindemiatrix", "zephyr", "zubenelgenubi"
 ];
 
-// Singleton AudioContext - Lazy Initialization
-let audioContextInstance: AudioContext | null = null;
-
 export function getAudioContext(): AudioContext {
-  if (!audioContextInstance || audioContextInstance.state === 'closed') {
-    try {
-      const AudioContext = window.AudioContext || (window as any).webkitAudioContext;
-      audioContextInstance = new AudioContext();
-    } catch (e) {
-      console.error("AudioContext not supported", e);
-      throw new Error("Audio playback is not supported in this browser.");
-    }
+  try {
+    return getSharedAudioContext();
+  } catch (error) {
+    console.error("AudioContext not supported", error);
+    throw error;
   }
-  
-  // Attempt to resume if suspended (browser policy)
-  if (audioContextInstance.state === 'suspended') {
-    audioContextInstance.resume().catch(err => console.debug("Auto-resume AudioContext:", err));
-  }
-  
-  return audioContextInstance;
 }
 
 // Helper to parse API error message nicely

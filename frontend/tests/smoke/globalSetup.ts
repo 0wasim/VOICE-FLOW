@@ -25,7 +25,7 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
       waitUntil: 'domcontentloaded',
       timeout: ROUTE_TIMEOUT_MS,
     });
-    await page.getByRole('button', { name: 'Open Reader tools' }).waitFor({
+    await page.getByTestId('reader-browse-home').waitFor({
       state: 'visible',
       timeout: ROUTE_TIMEOUT_MS,
     });

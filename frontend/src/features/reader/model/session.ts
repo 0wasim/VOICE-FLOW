@@ -50,3 +50,14 @@ export const getReaderAudioSyncFallbackDelay = (input: {
   const paceMs = emotionAware > 0 ? emotionAware : estimated > 0 ? estimated : defaultMs;
   return Math.max(1200, Math.min(60000, Math.round(paceMs + 350)));
 };
+
+export const shouldRunReaderBackgroundPolling = (input: {
+  sessionId?: string | null | undefined;
+  workspaceMode: 'browse' | 'playback';
+  visibilityState?: DocumentVisibilityState | undefined;
+}): boolean => {
+  const sessionId = String(input.sessionId || '').trim();
+  if (!sessionId) return false;
+  if (input.workspaceMode !== 'playback') return false;
+  return String(input.visibilityState || 'visible') !== 'hidden';
+};

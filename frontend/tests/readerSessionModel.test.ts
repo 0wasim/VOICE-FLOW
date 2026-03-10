@@ -3,6 +3,7 @@ import {
   getReaderAudioSyncFallbackDelay,
   getReaderDeleteCountdownLabel,
   READER_BILLING_RULE,
+  shouldRunReaderBackgroundPolling,
   shouldTriggerReaderPanelPrefetch,
   shouldTriggerReaderWindowPrefetch,
 } from '../src/features/reader/model/session';
@@ -31,5 +32,12 @@ describe('reader session model', () => {
     expect(getReaderAudioSyncFallbackDelay({ emotionAwareReadMs: 4200, estimatedReadMs: 3600 })).toBe(4550);
     expect(getReaderAudioSyncFallbackDelay({ estimatedReadMs: 2800 })).toBe(3150);
     expect(getReaderAudioSyncFallbackDelay({})).toBe(5550);
+  });
+
+  it('suspends background reader polling when playback is hidden or inactive', () => {
+    expect(shouldRunReaderBackgroundPolling({ sessionId: 'reader_1', workspaceMode: 'playback', visibilityState: 'visible' })).toBe(true);
+    expect(shouldRunReaderBackgroundPolling({ sessionId: 'reader_1', workspaceMode: 'playback', visibilityState: 'hidden' })).toBe(false);
+    expect(shouldRunReaderBackgroundPolling({ sessionId: 'reader_1', workspaceMode: 'browse', visibilityState: 'visible' })).toBe(false);
+    expect(shouldRunReaderBackgroundPolling({ sessionId: '', workspaceMode: 'playback', visibilityState: 'visible' })).toBe(false);
   });
 });

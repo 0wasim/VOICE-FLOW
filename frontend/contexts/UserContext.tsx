@@ -66,7 +66,7 @@ import { hasActiveAdminActor } from '../src/shared/auth/adminAccess';
 import { warmDriveTokenFromGoogleSignIn } from '../services/driveAuthService';
 import { resolveApiBaseUrl } from '../src/shared/api/config';
 import { STORAGE_KEYS } from '../src/shared/storage/keys';
-import { readStorageJson, writeStorageJson, removeStorageKey } from '../src/shared/storage/localStore';
+import { readStorageJson, writeStorageJson, removeStorageKey, writeStorageString } from '../src/shared/storage/localStore';
 
 interface ExtendedUserContextType extends UserContextType {
   syncCast: (cast: string[] | CharacterProfile[]) => void;
@@ -144,6 +144,14 @@ const isBearerTokenAuthMismatch = (error: unknown): boolean => {
 const localAdminBackendAuthMismatchMessage =
   'Local admin login is enabled in frontend, but backend auth enforcement is ON. ' +
   'Set VF_AUTH_ENFORCE=0 for local admin mode, or disable local admin login and sign in with Firebase.';
+
+const syncUserIdSetupRequirement = (required: boolean): void => {
+  if (required) {
+    writeStorageString(STORAGE_KEYS.uidSetupRequired, '1');
+    return;
+  }
+  removeStorageKey(STORAGE_KEYS.uidSetupRequired);
+};
 
 const normalizePlanNameForStats = (value: unknown): UserStats['planName'] => {
   const token = String(value || '').trim().toLowerCase();
@@ -338,7 +346,7 @@ const readFirestoreAdminStatus = async (uid: string): Promise<boolean> => {
 const mapFirebaseUserToProfile = async (): Promise<UserProfile> => {
   const current = firebaseAuth.currentUser;
   if (!current) return BLANK_USER;
-  const tokenResult = await current.getIdTokenResult(true).catch(() => null);
+  const tokenResult = await current.getIdTokenResult().catch(() => null);
   const hasAdminClaim = Boolean(tokenResult?.claims?.admin);
   const envOrClaimAdmin = isAdminIdentity(current.uid, current.email, hasAdminClaim);
   const firestoreAdmin = envOrClaimAdmin ? false : await readFirestoreAdminStatus(current.uid);
@@ -349,6 +357,7 @@ const mapFirebaseUserToProfile = async (): Promise<UserProfile> => {
   let userId = '';
   try {
     const accountProfile = await fetchAccountProfile(readSettingsBackendUrl());
+    syncUserIdSetupRequirement(Boolean(accountProfile?.requiredUserId));
     userId = String(accountProfile?.profile?.userId || '').trim().toLowerCase();
   } catch {
     // Profile setup can be completed later; auth should remain usable.
@@ -610,11 +619,10 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         if (localAdminSession) {
           setUser(mapLocalAdminSessionToProfile(localAdminSession));
           setCharacterLibrary(readStoredCharacterLibrary());
-          await refreshAdminActor();
-          await refreshEntitlements();
-          await loadHistory();
+          await Promise.allSettled([refreshAdminActor(), refreshEntitlements(), loadHistory()]);
           return;
         }
+        removeStorageKey(STORAGE_KEYS.uidSetupRequired);
         setUser(BLANK_USER);
         setCharacterLibrary(DEFAULT_CHARACTERS);
         setStats(INITIAL_STATS);
@@ -625,9 +633,7 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const profile = await mapFirebaseUserToProfile();
       setUser(profile);
       bootstrapCharacterSync(firebaseUser.uid);
-      await refreshAdminActor();
-      await refreshEntitlements();
-      await loadHistory();
+      await Promise.allSettled([refreshAdminActor(), refreshEntitlements(), loadHistory()]);
     });
     return () => {
       unsubscribe();
@@ -647,19 +653,6 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // user.adminActor intentionally excluded to avoid a fetch loop.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user.uid]);
-
-  const resolvePostSignInUserIdRequirement = async (): Promise<boolean> => {
-    try {
-      const accountProfile = await fetchAccountProfile(readSettingsBackendUrl());
-      const requiredUserId = Boolean(accountProfile?.requiredUserId);
-      const resolvedUserId = String(accountProfile?.profile?.userId || '').trim().toLowerCase();
-      setUser((prev) => ({ ...prev, userId: resolvedUserId || undefined }));
-      return requiredUserId;
-    } catch {
-      // Keep authentication usable even if profile service is temporarily unavailable.
-      return false;
-    }
-  };
 
   const signInWithEmail: UserContextType['signInWithEmail'] = async (email, password) => {
     const rawEmail = String(email || '').trim();
@@ -697,9 +690,8 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             };
           }
         }
-        await refreshEntitlements();
-        await loadHistory();
         removeStorageKey(STORAGE_KEYS.uidSetupRequired);
+        void Promise.allSettled([refreshAdminActor(), refreshEntitlements(), loadHistory()]);
         return { ok: true };
       }
 
@@ -720,9 +712,7 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
       try {
         await signInWithEmailAndPassword(firebaseAuth, fallbackEmail, String(password || ''));
-        await refreshEntitlements();
-        const requiresUserIdSetup = await resolvePostSignInUserIdRequirement();
-        return { ok: true, ...(requiresUserIdSetup ? { requiresUserIdSetup: true } : {}) };
+        return { ok: true };
       } catch (error: any) {
         return {
           ok: false,
@@ -745,9 +735,7 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       }
       await signInWithEmailAndPassword(firebaseAuth, normalizedEmail, String(password || ''));
-      await refreshEntitlements();
-      const requiresUserIdSetup = await resolvePostSignInUserIdRequirement();
-      return { ok: true, ...(requiresUserIdSetup ? { requiresUserIdSetup: true } : {}) };
+      return { ok: true };
     } catch (error: any) {
       return { ok: false, error: mapFirebaseAuthError(error) };
     }
@@ -845,9 +833,7 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const result = await signInWithPopup(firebaseAuth, googleProvider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       warmDriveTokenFromGoogleSignIn(credential);
-      await refreshEntitlements();
-      const requiresUserIdSetup = await resolvePostSignInUserIdRequirement();
-      return { ok: true, ...(requiresUserIdSetup ? { requiresUserIdSetup: true } : {}) };
+      return { ok: true };
     } catch (error: any) {
       return { ok: false, error: mapFirebaseAuthError(error) };
     }
@@ -861,7 +847,6 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     try {
       await signInWithPopup(firebaseAuth, facebookProvider);
-      await refreshEntitlements();
       return { ok: true };
     } catch (error: any) {
       return { ok: false, error: mapFirebaseAuthError(error) };
@@ -898,7 +883,6 @@ export const UserProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
       await confirmationRef.current.confirm(code);
       confirmationRef.current = null;
-      await refreshEntitlements();
       return { ok: true };
     } catch (error: any) {
       return { ok: false, error: mapFirebaseAuthError(error) };
