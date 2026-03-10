@@ -6,7 +6,6 @@ This folder contains Cloud Run production deployment assets for the split topolo
 - `voiceflow-worker` (internal ingress)
 - `voiceflow-gemini-runtime` (internal ingress)
 - `voiceflow-kokoro-runtime` (internal ingress)
-- `voiceflow-voice-transfer-runtime` (internal ingress)
 
 The API and worker use the same backend image with role-based startup:
 
@@ -63,7 +62,6 @@ Deploy without rebuilding images:
 - Worker: `min=2`, `max=50`, concurrency `1`, CPU always allocated
 - Gemini runtime: `min=1`, `max=20`
 - Kokoro runtime: `min=1`, `max=20`
-- Voice Transfer runtime: `min=0`, `max=10`
 - Execution environment: `gen2`
 - Startup CPU boost: enabled
 - Request timeouts: service-specific (`300s` to `1200s`)

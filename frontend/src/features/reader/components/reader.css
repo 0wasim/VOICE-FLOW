@@ -782,6 +782,13 @@
   line-height: 1.65;
 }
 
+.vf-reader__active-line {
+  border-radius: 0.7rem;
+  padding: 0.18rem 0.3rem;
+  background: color-mix(in srgb, var(--reader-accent-soft) 78%, transparent);
+  color: color-mix(in srgb, var(--reader-text) 86%, var(--reader-accent));
+}
+
 .vf-reader__window-head,
 .vf-reader__audit-row-head,
 .vf-reader__sheet-topbar {
@@ -1027,6 +1034,12 @@
   color: var(--reader-soft);
 }
 
+.vf-reader__field-note {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--reader-muted);
+}
+
 .vf-reader__input,
 .vf-reader__select {
   min-height: 2.85rem;
@@ -1036,6 +1049,12 @@
   border: 1px solid var(--reader-border);
   background: var(--reader-surface-strong);
   color: var(--reader-text);
+}
+
+.vf-reader__textarea {
+  min-height: 7.8rem;
+  padding: 0.8rem 0.95rem;
+  resize: vertical;
 }
 
 .vf-reader__select--dock {
@@ -1165,6 +1184,13 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.vf-reader__dock-engine {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
 }
 
 @keyframes vf-reader-dock-buffering {
@@ -1563,6 +1589,304 @@
   .vf-reader__webtoon-caption {
     padding: 0.85rem 0.85rem 0.95rem;
   }
+
+  .vf-reader__wire-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .vf-reader__wire-topbar {
+    grid-template-columns: 1fr;
+  }
+
+  .vf-reader__wire-filters {
+    justify-content: flex-start;
+  }
+}
+
+.vf-reader__wire-home {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.vf-reader__wire-topbar {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.1fr) minmax(260px, 1fr) auto;
+  gap: 0.8rem;
+  align-items: center;
+  border: 1px solid var(--reader-border);
+  border-radius: 1rem;
+  background: var(--reader-surface-strong);
+  padding: 0.8rem;
+}
+
+.vf-reader__wire-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  border: 1px solid var(--reader-border);
+  background: var(--reader-surface-muted);
+  border-radius: 999px;
+  padding: 0.5rem 0.75rem;
+  color: var(--reader-muted);
+}
+
+.vf-reader__wire-search input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--reader-text);
+  outline: none;
+}
+
+.vf-reader__wire-surfaces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.vf-reader__wire-chip {
+  border: 1px solid var(--reader-border);
+  background: var(--reader-surface-muted);
+  color: var(--reader-muted);
+  border-radius: 999px;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.78rem;
+  text-transform: lowercase;
+}
+
+.vf-reader__wire-chip--active {
+  border-color: color-mix(in srgb, var(--reader-accent) 50%, var(--reader-border));
+  color: var(--reader-text);
+  background: color-mix(in srgb, var(--reader-accent-soft) 36%, var(--reader-surface-muted));
+}
+
+.vf-reader__wire-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.vf-reader__wire-filter {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 999px;
+  border: 1px solid var(--reader-border);
+  background: var(--reader-surface-muted);
+  color: var(--reader-muted);
+}
+
+.vf-reader__wire-filter--active {
+  border-color: color-mix(in srgb, var(--reader-accent) 55%, var(--reader-border));
+  color: var(--reader-text);
+}
+
+.vf-reader__wire-grid {
+  display: grid;
+  gap: 0.9rem;
+  grid-template-columns: minmax(220px, 0.95fr) minmax(260px, 1.05fr) minmax(220px, 0.9fr);
+}
+
+.vf-reader__wire-left,
+.vf-reader__wire-book,
+.vf-reader__wire-comic {
+  border: 1px solid var(--reader-border);
+  border-radius: 1rem;
+  background: var(--reader-surface-strong);
+  padding: 0.85rem;
+  min-height: 24rem;
+}
+
+.vf-reader__wire-left {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.vf-reader__wire-region-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.vf-reader__wire-region {
+  border: 1px solid var(--reader-border);
+  border-radius: 999px;
+  background: var(--reader-surface-muted);
+  color: var(--reader-muted);
+  padding: 0.25rem 0.6rem;
+  font-size: 0.74rem;
+}
+
+.vf-reader__wire-region--active {
+  border-color: color-mix(in srgb, var(--reader-accent) 48%, var(--reader-border));
+  color: var(--reader-text);
+}
+
+.vf-reader__wire-rail {
+  border: 1px solid var(--reader-border);
+  border-radius: 0.85rem;
+  background: var(--reader-surface-muted);
+  padding: 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.vf-reader__wire-rail strong {
+  font-size: 0.75rem;
+  text-transform: lowercase;
+  color: var(--reader-soft);
+}
+
+.vf-reader__wire-rail p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--reader-muted);
+}
+
+.vf-reader__wire-rail button {
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--reader-text);
+  padding: 0.15rem 0;
+  font-size: 0.82rem;
+}
+
+.vf-reader__wire-import {
+  margin-top: auto;
+  border: 1px dashed var(--reader-border);
+  border-radius: 0.85rem;
+  background: color-mix(in srgb, var(--reader-surface-muted) 86%, transparent);
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.vf-reader__wire-import strong {
+  text-transform: lowercase;
+}
+
+.vf-reader__wire-import p {
+  margin: 0;
+  color: var(--reader-muted);
+  font-size: 0.8rem;
+}
+
+.vf-reader__wire-actions {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.vf-reader__wire-book,
+.vf-reader__wire-comic {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 0.55rem;
+}
+
+.vf-reader__wire-book header,
+.vf-reader__wire-comic header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.vf-reader__wire-book header strong,
+.vf-reader__wire-comic header strong {
+  text-transform: lowercase;
+  font-size: 0.78rem;
+  color: var(--reader-soft);
+}
+
+.vf-reader__wire-book header span,
+.vf-reader__wire-comic header span {
+  font-size: 0.92rem;
+  color: var(--reader-text);
+}
+
+.vf-reader__wire-scroll {
+  border: 1px solid var(--reader-border);
+  border-radius: 0.85rem;
+  background: color-mix(in srgb, var(--reader-surface) 86%, transparent);
+  padding: 0.7rem;
+  overflow: auto;
+  max-height: 28rem;
+}
+
+.vf-reader__wire-scroll p {
+  margin: 0 0 0.45rem;
+  line-height: 1.5;
+  color: var(--reader-muted);
+}
+
+.vf-reader__wire-line--active {
+  background: color-mix(in srgb, var(--reader-accent-soft) 54%, transparent);
+  border-radius: 0.5rem;
+  color: var(--reader-text);
+  padding: 0.25rem 0.35rem;
+}
+
+.vf-reader__wire-book footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--reader-muted);
+  font-size: 0.78rem;
+}
+
+.vf-reader__wire-comic-stage {
+  position: relative;
+  border: 1px solid var(--reader-border);
+  border-radius: 0.85rem;
+  background: color-mix(in srgb, var(--reader-surface) 84%, transparent);
+  overflow: hidden;
+  min-height: 21rem;
+}
+
+.vf-reader__wire-comic-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.vf-reader__wire-comic-placeholder {
+  height: 100%;
+  min-height: 21rem;
+  display: grid;
+  place-content: center;
+  gap: 0.4rem;
+  text-align: center;
+  color: var(--reader-muted);
+}
+
+.vf-reader__wire-comic-caption {
+  position: absolute;
+  left: 0.6rem;
+  right: 0.6rem;
+  bottom: 0.6rem;
+  border: 1px solid var(--reader-border);
+  border-radius: 0.7rem;
+  background: color-mix(in srgb, var(--reader-surface-strong) 88%, transparent);
+  padding: 0.45rem 0.55rem;
+}
+
+.vf-reader__wire-comic-caption p {
+  margin: 0;
+  color: var(--reader-text);
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.vf-reader__wire-loading {
+  border: 1px solid var(--reader-border);
+  border-radius: 0.8rem;
+  background: var(--reader-surface-muted);
+  color: var(--reader-muted);
+  padding: 0.55rem 0.75rem;
 }
 
 .vf-motion-off .vf-reader__dock-play--buffering {

@@ -56,14 +56,11 @@ import {
 import {
   cancelDubbingJob,
   checkMediaBackendHealth,
-  convertVoiceTransferCover,
   createDubbingJobV2,
   downloadDubbingChunk,
   downloadDubbingReport,
   downloadDubbingResult,
   getDubbingJob,
-  listVoiceTransferModels,
-  loadVoiceTransferModel,
   resolveMediaBackendUrl,
   switchTtsEngineRuntime,
   transcribeVideoWithBackend,
@@ -79,7 +76,6 @@ import {
 import { EngineRuntimeStrip } from '../components/EngineRuntimeStrip';
 import { ProofreadCluster } from '../components/ProofreadCluster';
 import { StudioTranslateBar } from '../components/StudioTranslateBar';
-import { DubbingTranslateBar } from '../components/DubbingTranslateBar';
 import { SectionCard } from '../components/SectionCard';
 import { BrandLogo } from '../components/BrandLogo';
 import { BlockScriptEditor } from '../components/studio/BlockScriptEditor';
@@ -94,6 +90,17 @@ import { fetchTtsEnginesStatus } from '../src/shared/api/gatewayClient';
 import { getDefaultApiBaseUrl, sanitizeConfiguredApiBaseUrl } from '../src/shared/api/config';
 import { useWorkspaceViewport } from '../src/shared/ui/useWorkspaceViewport';
 import {
+  createRuntimePollTabId,
+  isRuntimePollCoordinationAvailable,
+  readRuntimePollSnapshot,
+  releaseRuntimePollLeadership,
+  renewRuntimePollLeadership,
+  RUNTIME_POLL_LEADER_KEY,
+  RUNTIME_POLL_SNAPSHOT_KEY,
+  writeRuntimePollSnapshot,
+} from '../src/shared/runtime/runtimePollCoordinator';
+import { resolveRuntimePollMode } from '../src/shared/runtime/runtimePollScheduler';
+import {
   normalizeAssistantProviderControlsEnabled,
   normalizePreferUserGeminiKey,
   resolveAssistantProviderRouting,
@@ -104,7 +111,7 @@ import { useNotifications } from '../src/shared/notifications/NotificationProvid
 import { NOTIFICATION_DEEP_LINK_EVENT, readNotificationDeepLink } from '../src/shared/notifications/deepLink';
 import { fetchAccountProfile, type TokenPackKey } from '../services/accountService';
 import { firebaseAuth } from '../services/firebaseClient';
-import { SimplifiedDubbingTab } from '../src/features/dubbing/components/SimplifiedDubbingTab';
+import { extractNovelTextFromFile } from '../services/novelImportService';
 import {
   canUseStudioQueue,
   computeStudioQueueMasterOrder,
@@ -136,7 +143,6 @@ interface MainAppProps {
   setScreen: (screen: AppScreen) => void;
 }
 
-type LabMode = 'CLONING' | 'COVERS';
 type UiTheme = 'light' | 'dark' | 'system';
 type UiDensity = 'comfortable' | 'compact';
 type UiMotionLevel = 'off' | 'balanced' | 'rich';
@@ -146,6 +152,23 @@ interface EngineRuntimeStatus {
   state: EngineRuntimeState;
   detail: string;
 }
+
+const ENGINE_RUNTIME_STATE_SET: ReadonlySet<EngineRuntimeState> = new Set([
+  'checking',
+  'starting',
+  'online',
+  'offline',
+  'not_configured',
+  'standby',
+]);
+
+const normalizeEngineRuntimeState = (
+  rawState: unknown,
+  fallback: EngineRuntimeState = 'offline'
+): EngineRuntimeState => {
+  const token = String(rawState || '').trim().toLowerCase() as EngineRuntimeState;
+  return ENGINE_RUNTIME_STATE_SET.has(token) ? token : fallback;
+};
 
 interface RuntimeAccessProbe {
   ok: boolean;
@@ -210,6 +233,23 @@ interface CachedDubbingStems {
   duration: number;
 }
 
+type AssistantApplyMode = 'replace' | 'append';
+
+interface AssistantRequestOptions {
+  applyToEditor?: boolean;
+  applyMode?: AssistantApplyMode;
+  historyText?: string;
+}
+
+interface AssistantQuickAction {
+  id: string;
+  label: string;
+  prompt: string;
+  applyToEditor: boolean;
+  applyMode: AssistantApplyMode;
+  requiresContext?: boolean;
+}
+
 type HealthSeverity = 'ok' | 'warn' | 'error';
 
 interface BackendHealthState {
@@ -228,18 +268,27 @@ interface DubbingUiState {
   updatedAt: number;
 }
 
-const ENGINE_ORDER: GenerationSettings['engine'][] = ['KOKORO', 'GOOD', 'NEURAL2', 'GEM'];
+const ENGINE_ORDER: GenerationSettings['engine'][] = ['KOKORO', 'NEURAL2', 'GEM'];
 const FALLBACK_RUNTIME_URLS: Record<GenerationSettings['engine'], string> = {
   GEM: 'http://127.0.0.1:7810',
-  GOOD: 'http://127.0.0.1:7810',
   NEURAL2: 'http://127.0.0.1:7810',
   KOKORO: 'http://127.0.0.1:7820',
 };
 const DEFAULT_MEDIA_BACKEND_URL = getDefaultApiBaseUrl();
+const readPositiveIntEnv = (value: unknown, fallback: number): number => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.floor(parsed);
+};
+const RUNTIME_STATUS_ACTIVE_POLL_MS = readPositiveIntEnv(import.meta.env.VITE_RUNTIME_STATUS_ACTIVE_POLL_MS, 3000);
+const RUNTIME_STATUS_COOLDOWN_POLL_MS = readPositiveIntEnv(import.meta.env.VITE_RUNTIME_STATUS_COOLDOWN_POLL_MS, 30000);
+const RUNTIME_STATUS_COOLDOWN_WINDOW_MS = readPositiveIntEnv(import.meta.env.VITE_RUNTIME_STATUS_COOLDOWN_WINDOW_MS, 120000);
+const RUNTIME_STATUS_ACCESS_KEEPALIVE_MS = 10 * 60 * 1000;
+const RUNTIME_STATUS_LEADER_HEARTBEAT_MS = 5000;
+const RUNTIME_STATUS_LEADER_LEASE_MS = 20000;
 
 const EMPTY_RUNTIME_CATALOG: Record<GenerationSettings['engine'], VoiceOption[]> = {
   GEM: [],
-  GOOD: [],
   NEURAL2: [],
   KOKORO: [],
 };
@@ -248,7 +297,6 @@ const DEFAULT_KOKORO_VOICE_ID = KOKORO_VOICES[0]?.id ?? DEFAULT_GEM_VOICE_ID;
 const BUILT_IN_VOICE_IDS = new Set([...VOICES.map((voice) => voice.id), ...KOKORO_VOICES.map((voice) => voice.id)]);
 const FREE_TIER_ALLOWED_VOICE_IDS: Record<GenerationSettings['engine'], string[]> = {
   GEM: ['v2', 'v4', 'v6', 'v8', 'v10', 'v1', 'v3', 'v5', 'v7', 'v9'],
-  GOOD: ['v2', 'v4', 'v6', 'v8', 'v10', 'v1', 'v3', 'v5', 'v7', 'v9'],
   NEURAL2: ['v2', 'v4', 'v6', 'v8', 'v10', 'v1', 'v3', 'v5', 'v7', 'v9'],
   KOKORO: [
       'af_heart',
@@ -288,8 +336,6 @@ const TOKEN_PACK_MATRIX: Record<TokenPackKey, { label: string; vf: number; stand
   ultra: { label: 'Ultra', vf: 600000, standardInr: 5200, scaleInr: 4160 },
 };
 type AdminOpsTab = 'usage' | 'guardian' | 'alerts' | 'scheduler' | 'audit' | 'analytics';
-const LEGACY_DUBBING_UI_ENABLED = false;
-
 const resolveWorkspaceTabFromUrl = (): Tab => {
   if (typeof window === 'undefined') return Tab.STUDIO;
   const token = String(new URLSearchParams(window.location.search).get('vf-tab') || '').trim().toUpperCase();
@@ -317,12 +363,28 @@ const normalizeAllowedEngines = (value: unknown): GenerationSettings['engine'][]
   if (!Array.isArray(value)) return [];
   const out = new Set<GenerationSettings['engine']>();
   value.forEach((item) => {
-    const token = String(item || '').trim().toUpperCase();
-    if (token === 'KOKORO' || token === 'GOOD' || token === 'NEURAL2' || token === 'GEM') {
-      out.add(token as GenerationSettings['engine']);
-    }
+    out.add(normalizeEngineToken(item));
   });
   return Array.from(out);
+};
+
+const normalizeEngineToken = (
+  value: unknown,
+  fallback: GenerationSettings['engine'] = 'GEM'
+): GenerationSettings['engine'] => {
+  const token = String(value || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!token) return fallback;
+  if (token === 'KOKORO' || token === 'KOKORO_RUNTIME' || token === 'BASIC' || token === 'BS') return 'KOKORO';
+  if (token === 'NEURAL2' || token === 'NEURAL_2' || token === 'NURAL2' || token === 'NURAL_2' || token === 'HD') return 'NEURAL2';
+  if (
+    token === 'GEM' ||
+    token === 'GEMINI' ||
+    token === 'GOOD' ||
+    token === 'GOOD_LITE' ||
+    token === 'PRIME' ||
+    token === 'PR'
+  ) return 'GEM';
+  return fallback;
 };
 
 const DEFAULT_SETTINGS: GenerationSettings = {
@@ -367,8 +429,7 @@ const normalizeServiceSetting = (value: unknown, fallback: string): string => (
 
 const normalizeSettings = (input: unknown): GenerationSettings => {
   const value = (input && typeof input === 'object') ? input as Record<string, any> : {};
-  const legacyEngine = typeof value.engine === 'string' ? value.engine : DEFAULT_SETTINGS.engine;
-  const engine = (legacyEngine === 'GEM' || legacyEngine === 'GOOD' || legacyEngine === 'NEURAL2' || legacyEngine === 'KOKORO') ? legacyEngine : 'GEM';
+  const engine = normalizeEngineToken(value.engine, DEFAULT_SETTINGS.engine);
   const defaultVoice = engine === 'KOKORO'
     ? DEFAULT_KOKORO_VOICE_ID
     : DEFAULT_GEM_VOICE_ID;
@@ -421,12 +482,7 @@ const normalizeSettings = (input: unknown): GenerationSettings => {
       : DEFAULT_SETTINGS.multiSpeakerEnabled,
     mediaBackendUrl: mediaBackendSanitized.value,
     backendApiKey: typeof value.backendApiKey === 'string' ? value.backendApiKey.trim() : DEFAULT_SETTINGS.backendApiKey,
-    voiceModel:
-      typeof value.voiceModel === 'string'
-        ? value.voiceModel
-        : typeof value.llvcModel === 'string'
-          ? value.llvcModel
-          : DEFAULT_SETTINGS.voiceModel,
+    voiceModel: typeof value.voiceModel === 'string' ? value.voiceModel : DEFAULT_SETTINGS.voiceModel,
     geminiTtsServiceUrl: normalizeServiceSetting(value.geminiTtsServiceUrl, DEFAULT_SETTINGS.geminiTtsServiceUrl || FALLBACK_RUNTIME_URLS.GEM),
     kokoroTtsServiceUrl: normalizeServiceSetting(value.kokoroTtsServiceUrl, DEFAULT_SETTINGS.kokoroTtsServiceUrl || FALLBACK_RUNTIME_URLS.KOKORO),
     kokoroStandbyIdleMs: typeof value.kokoroStandbyIdleMs === 'number' && Number.isFinite(value.kokoroStandbyIdleMs)
@@ -450,82 +506,6 @@ const normalizeSettings = (input: unknown): GenerationSettings => {
 
   return normalized;
 };
-
-const DUBBING_SOURCE_LANGUAGE_OPTIONS: Array<{ code: string; label: string }> = [
-  { code: 'auto', label: 'Auto Detect' },
-  { code: 'en', label: 'English' },
-  { code: 'hi', label: 'Hindi' },
-  { code: 'bn', label: 'Bengali' },
-  { code: 'zh', label: 'Chinese' },
-  { code: 'ja', label: 'Japanese' },
-  { code: 'ru', label: 'Russian' },
-];
-
-const VIDEO_PIPELINE_2026_PHASES: Array<{ title: string; body: string }> = [
-  {
-    title: 'Phase 1: Deep Acoustic Deconstruction (Acoustic Isolation)',
-    body: 'Isolate dialogue from M&E, then dereverb to produce a dry vocal stem for clean remixing. Default stack: UVR5-compatible BS-Roformer-Viperx-1297 with UVR DeEcho/DeReverb.',
-  },
-  {
-    title: 'Phase 2: Multimodal Analysis (Director Layer)',
-    body: 'Gemini 3 Flash builds Director JSON with speaker diarization, affective tags (whisper, grit, sarcasm), and exact start_ms/end_ms timing markers.',
-  },
-  {
-    title: 'Phase 3: Isochrony-Aware Translation (Sync Script)',
-    body: 'Translation is iteratively rewritten until syllable ratio stays within configured tolerance (default +-10%) so timing remains aligned.',
-  },
-  {
-    title: 'Phase 4: Base Performance Generation (Gemini TTS)',
-    body: 'Gemini 2.5 Flash TTS generates the acting base with director tags injected and segment-level dynamic speaking_rate fitted to duration windows.',
-  },
-  {
-    title: 'Phase 5: CPU-Optimized Voice Transfer',
-    body: 'W-Okada voice transfer applies the target timbre onto translated performance while preserving rhythm and expressive cues, with per-segment RTF tracking.',
-  },
-  {
-    title: 'Phase 6: Visual Lip-Sync (Final Assembly)',
-    body: 'Wav2Lip-ONNX re-animates mouth movement to match target phonemes. LPIPS validation runs when available, otherwise warns and continues.',
-  },
-];
-
-const VIDEO_PIPELINE_2026_SUMMARY_ROWS: Array<{ step: string; tool: string; modality: string; benefit: string }> = [
-  {
-    step: 'Isolation',
-    tool: 'UVR5 (RoFormer)',
-    modality: 'Audio',
-    benefit: 'Removes music bleed and original room reverb.',
-  },
-  {
-    step: 'Logic',
-    tool: 'Gemini 3 Flash',
-    modality: 'Multimodal',
-    benefit: 'Precise emotional and temporal mapping.',
-  },
-  {
-    step: 'Translation',
-    tool: 'IAMT Prompting',
-    modality: 'Text',
-    benefit: 'Syllable-matched for duration alignment.',
-  },
-  {
-    step: 'Base Vocal',
-    tool: 'Gemini 2.5 TTS',
-    modality: 'Audio',
-    benefit: 'High-fidelity emotional performance.',
-  },
-  {
-    step: 'Cloning',
-    tool: 'Voice Transfer',
-    modality: 'Audio',
-    benefit: 'CPU-friendly timbre transfer with acting preserved.',
-  },
-  {
-    step: 'Lip-Sync',
-    tool: 'Wav2Lip-ONNX',
-    modality: 'Video',
-    benefit: 'Aligns mouth movement at 256x256 output path.',
-  },
-];
 
 const cleanDubbingLine = (line: string): string => (
   String(line || '')
@@ -641,16 +621,20 @@ const ResourceMonitor = ({ isWorking }: { isWorking: boolean }) => {
         }
     } catch(e) {}
 
-    const interval = setInterval(() => {
+    let intervalId: number | null = null;
+    const runTick = () => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+            return;
+        }
         // 2. RAM Usage (Chrome only)
         const mem = (performance as any).memory;
         const ramUsage = mem ? Math.round(mem.usedJSHeapSize / 1024 / 1024) : 0;
 
         // 3. CPU Simulation
         // We can't get real CPU load in JS, so we simulate based on "isWorking" + randomness
-        let targetCpu = isWorking ? 65 : 5; 
+        const targetCpu = isWorking ? 65 : 5;
         const fluctuation = Math.random() * 10 - 5;
-        
+
         setStats(prev => {
             const currentCpu = prev.cpu;
             const drift = (targetCpu + fluctuation) - currentCpu;
@@ -664,10 +648,33 @@ const ResourceMonitor = ({ isWorking }: { isWorking: boolean }) => {
                 ramHistory: [...prev.ramHistory.slice(-19), nextRam],
             };
         });
+    };
 
-    }, 1000);
+    const startPolling = () => {
+        if (intervalId !== null) {
+            window.clearInterval(intervalId);
+            intervalId = null;
+        }
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+            return;
+        }
+        const cadenceMs = isWorking ? 1000 : 5000;
+        intervalId = window.setInterval(runTick, cadenceMs);
+        runTick();
+    };
 
-    return () => clearInterval(interval);
+    const onVisibilityChange = () => {
+        startPolling();
+    };
+
+    startPolling();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        if (intervalId !== null) {
+            window.clearInterval(intervalId);
+        }
+    };
   }, [isWorking]);
 
   return (
@@ -739,7 +746,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   // --- State ---
   const [activeTab, setActiveTab] = useState<Tab>(resolveWorkspaceTabFromUrl);
   const [initialAdminOpsTab, setInitialAdminOpsTab] = useState<AdminOpsTab>(resolveAdminOpsTabFromUrl);
-  const [labMode, setLabMode] = useState<LabMode>('CLONING');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   
   // Studio Text State
@@ -783,7 +789,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   const generationFailureBurstRef = useRef(0);
   const lastRuntimeStatesRef = useRef<Record<GenerationSettings['engine'], EngineRuntimeState>>({
     GEM: 'checking',
-    GOOD: 'checking',
     NEURAL2: 'checking',
     KOKORO: 'checking',
   });
@@ -831,6 +836,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   // Editor Tools
   const [isAiWriting, setIsAiWriting] = useState(false);
+  const [isStudioImporting, setIsStudioImporting] = useState(false);
   const [isAutoAssigningCast, setIsAutoAssigningCast] = useState(false);
   const [detectedLang, setDetectedLang] = useState<string | null>(null);
   const [detectedSpeakers, setDetectedSpeakers] = useState<string[]>([]);
@@ -847,6 +853,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   });
   const settingsPanelRef = useRef<HTMLDivElement>(null);
   const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+  const studioImportInputRef = useRef<HTMLInputElement>(null);
 
   const toggleStudioMobilePanel = useCallback((panel: keyof typeof studioMobilePanels) => {
     setStudioMobilePanels((prev) => ({ ...prev, [panel]: !prev[panel] }));
@@ -860,6 +867,9 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       { role: 'ai', text: "Hello! I'm your creative assistant. I can help you write, edit, or direct your video." }
   ]);
   const [isChatLoading, setIsChatLoading] = useState(false);
+  const [assistantAutoApply, setAssistantAutoApply] = useState(true);
+  const [assistantApplyMode, setAssistantApplyMode] = useState<AssistantApplyMode>('append');
+  const [lastAssistantDraft, setLastAssistantDraft] = useState('');
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   // Lab & Dubbing State
@@ -897,20 +907,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   // --- Real Media Backend State (Voice Transfer + Video Tools) ---
   const [backendHealth, setBackendHealth] = useState<BackendHealthState | null>(null);
   const [isCheckingBackend, setIsCheckingBackend] = useState(false);
-  const [voiceTransferModels, setVoiceTransferModels] = useState<string[]>([]);
-  const [isLoadingLlvcModels, setIsLoadingLlvcModels] = useState(false);
-  const [llvcSourceFile, setLlvcSourceFile] = useState<File | null>(null);
-  const [llvcSourcePreviewUrl, setLlvcSourcePreviewUrl] = useState<string | null>(null);
-  const [isLlvcSourcePlaying, setIsLlvcSourcePlaying] = useState(false);
-  const [llvcPitchShift, setLlvcPitchShift] = useState(0);
-  const [llvcPreset, setLlvcPreset] = useState<'tts_realtime'>('tts_realtime');
-  const [llvcF0Method, setLlvcF0Method] = useState<'rmvpe' | 'harvest' | 'crepe' | 'pm'>('rmvpe');
-  const [llvcIndexRate, setLlvcIndexRate] = useState(0.5);
-  const [llvcFilterRadius, setLlvcFilterRadius] = useState(3);
-  const [llvcRmsMixRate, setLlvcRmsMixRate] = useState(1.0);
-  const [llvcProtect, setLlvcProtect] = useState(0.33);
-  const [isGeneratingLlvcCover, setIsGeneratingLlvcCover] = useState(false);
-  const [llvcCoverUrl, setLlvcCoverUrl] = useState<string | null>(null);
   const [dubbingUiState, setDubbingUiState] = useState<DubbingUiState>({
       phase: 'idle',
       progress: 0,
@@ -934,7 +930,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const dubAudioRef = useRef<HTMLAudioElement>(null);
-  const llvcSourceMediaRef = useRef<HTMLMediaElement | null>(null);
   const dubbingStemsRef = useRef<CachedDubbingStems | null>(null);
   const activeDubbingJobIdRef = useRef<string>('');
   const dubbingLiveAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -1044,7 +1039,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   const [managedActiveEngine, setManagedActiveEngine] = useState<GenerationSettings['engine'] | null>(null);
   const [ttsRuntimeStatus, setTtsRuntimeStatus] = useState<Record<GenerationSettings['engine'], EngineRuntimeStatus>>({
     GEM: { state: 'checking', detail: 'Checking...' },
-    GOOD: { state: 'checking', detail: 'Checking...' },
     NEURAL2: { state: 'checking', detail: 'Checking...' },
     KOKORO: { state: 'checking', detail: 'Checking...' },
 
@@ -1054,6 +1048,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
     detail: 'Checking authentication...',
     checkedAt: 0,
   });
+  const [runtimePollLeaderVersion, setRuntimePollLeaderVersion] = useState(0);
+  const runtimePollTabIdRef = useRef<string>(createRuntimePollTabId());
+  const runtimePollIsLeaderRef = useRef(false);
+  const runtimePollActiveUntilRef = useRef(0);
+  const runtimePollCooldownUntilRef = useRef(0);
+  const runtimePollRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const runtimePollWasBusyRef = useRef(false);
   const [runtimeVoiceCatalogs, setRuntimeVoiceCatalogs] = useState<Record<GenerationSettings['engine'], VoiceOption[]>>(
     EMPTY_RUNTIME_CATALOG
   );
@@ -1073,7 +1074,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           ? entitlementAllowedEngines
           : isPaidBillingPlan
             ? [...ENGINE_ORDER]
-            : ['KOKORO', 'GOOD', 'NEURAL2']
+            : ['KOKORO', 'NEURAL2']
     ),
     [entitlementAllowedEngines, hasUnlimitedAccess, isPaidBillingPlan]
   );
@@ -1134,6 +1135,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       lowered.includes('failed to fetch')
     ) {
       return 'Cannot connect to backend service. Verify backend health and CORS configuration, then retry.';
+    }
+    if (
+      lowered.includes('x-admin-unlock') ||
+      lowered.includes('admin-unlock') ||
+      lowered.includes('admin session unlock')
+    ) {
+      return 'Runtime start is admin-locked. Open Settings > Admin and verify session unlock, then retry.';
     }
     if (lowered.includes('did not become online') || lowered.includes('timeout')) {
       return 'Runtime is taking too long to start. Retry or check service health.';
@@ -1407,7 +1415,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   }, [pumpDubbingLivePlayback]);
   const billingActions = useBillingActions({ baseUrl: mediaBackendUrl });
   const isGemRuntimeEngine = useCallback(
-    (engine: GenerationSettings['engine']) => engine === 'GEM' || engine === 'GOOD' || engine === 'NEURAL2',
+    (engine: GenerationSettings['engine']) => engine === 'GEM' || engine === 'NEURAL2',
     []
   );
   const normalizeRuntimeUrl = (url?: string): string => (url || '').trim().replace(/\/+$/, '');
@@ -1902,7 +1910,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   );
 
   const activeScriptLanguageCode =
-      activeTab === Tab.DUBBING ? dubbingTextLanguageCode : studioTextLanguageCode;
+      false ? dubbingTextLanguageCode : studioTextLanguageCode;
 
   const studioParsedScript = useMemo(() => parseMultiSpeakerScript(text), [text]);
   const studioCrewTags = useMemo(
@@ -1912,7 +1920,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   const castSpeakers = useMemo(() => {
       const names = new Set<string>();
-      const script = activeTab === Tab.DUBBING ? dubScript : text;
+      const script = false ? dubScript : text;
       if (script.trim()) {
           const parsed = activeTab === Tab.STUDIO ? studioParsedScript : parseMultiSpeakerScript(script);
           parsed.speakersList
@@ -1946,7 +1954,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           return;
       }
 
-      const sourceScript = activeTab === Tab.DUBBING ? dubScript : text;
+      const sourceScript = false ? dubScript : text;
       if (!sourceScript.trim()) {
           showToast('Write or paste a script first.', 'info');
           return;
@@ -2131,69 +2139,105 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       [getStaticVoicesForEngine, mediaBackendUrl, mergeVoiceCatalogs, withVoiceMeta]
   );
 
+  const toRuntimeStatus = useCallback((
+      engine: GenerationSettings['engine'],
+      engineItem: any
+  ): EngineRuntimeStatus => {
+      if (!engineItem || typeof engineItem !== 'object') {
+          return { state: 'offline', detail: sanitizeUiText('Gateway did not return runtime status.') };
+      }
+      const stateToken = normalizeEngineRuntimeState(engineItem.state, 'offline');
+      const runtimeReady = typeof engineItem.ready === 'boolean' ? engineItem.ready : stateToken === 'online';
+      const detail = sanitizeUiText(String(engineItem.detail || 'Runtime status updated.')) || 'Runtime status updated.';
+      if (stateToken === 'not_configured') {
+          return { state: 'not_configured', detail };
+      }
+      if (stateToken === 'starting' || (stateToken === 'online' && !runtimeReady)) {
+          return { state: 'starting', detail };
+      }
+      if (stateToken === 'online') {
+          return { state: 'online', detail };
+      }
+      if (stateToken === 'standby') {
+          return { state: 'standby', detail };
+      }
+      return { state: 'offline', detail };
+  }, []);
+
+  const applyRuntimeStatusMap = useCallback((
+      nextStatuses: Record<GenerationSettings['engine'], EngineRuntimeStatus>,
+      options?: { broadcast?: boolean }
+  ) => {
+      setTtsRuntimeStatus(nextStatuses);
+      if (options?.broadcast === false) return;
+      void writeRuntimePollSnapshot(runtimePollTabIdRef.current, nextStatuses);
+  }, []);
+
   const probeRuntimeStatus = useCallback(async (_engine: GenerationSettings['engine']): Promise<EngineRuntimeStatus> => {
       try {
           const payload = await fetchTtsEnginesStatus(_engine, mediaBackendUrl);
           const engineItem = payload.engines?.[_engine];
-          if (!engineItem) {
-              return { state: 'offline', detail: sanitizeUiText('Gateway did not return runtime status.') };
-          }
-          if (engineItem.state === 'online' || engineItem.state === 'starting' || engineItem.state === 'offline') {
-              const runtimeReady = typeof engineItem.ready === 'boolean' ? engineItem.ready : engineItem.state === 'online';
-              const runtimeState: EngineRuntimeState =
-                  engineItem.state === 'online' && !runtimeReady ? 'starting' : engineItem.state;
-              const runtimeDetail = sanitizeUiText(engineItem.detail || 'Runtime status updated.');
-              return { state: runtimeState, detail: runtimeDetail };
-          }
-          return { state: 'offline', detail: sanitizeUiText(engineItem.detail || 'Runtime status unavailable.') };
+          return toRuntimeStatus(_engine, engineItem);
       } catch (error: unknown) {
           const rawDetail = error instanceof Error ? error.message : 'Runtime offline';
           const detail = sanitizeUiText(rawDetail || 'Runtime offline');
           return { state: 'offline', detail };
       }
-  }, [mediaBackendUrl]);
+  }, [mediaBackendUrl, toRuntimeStatus]);
 
-  const refreshTtsRuntimeStatus = async () => {
-      const browserKokoroEnabled = isBrowserKokoroExecutionEnabled();
-      const statuses = await Promise.all(
-          ENGINE_ORDER.map(async (engine) => {
+  const refreshTtsRuntimeStatus = useCallback(async (options?: { broadcast?: boolean }): Promise<void> => {
+      if (runtimePollRefreshInFlightRef.current) {
+          return runtimePollRefreshInFlightRef.current;
+      }
+      const inFlight = (async () => {
+          const payload = await fetchTtsEnginesStatus(undefined, mediaBackendUrl);
+          const browserKokoroEnabled = isBrowserKokoroExecutionEnabled();
+          const nextStatuses = {} as Record<GenerationSettings['engine'], EngineRuntimeStatus>;
+          for (const engine of ENGINE_ORDER) {
               if (engine === 'KOKORO' && browserKokoroEnabled) {
                   const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
                   const browserState = kokoroBrowserRuntime.getState();
                   if (isLimitReached) {
-                      return [engine, { state: 'standby', detail: 'Daily limit reached. Local ONNX CPU runtime disabled.' }] as const;
+                      nextStatuses[engine] = { state: 'standby', detail: 'Daily limit reached. Local ONNX CPU runtime disabled.' };
+                      continue;
                   }
                   if (browserState === 'ready') {
-                      return [engine, { state: 'online', detail: 'Local ONNX CPU runtime ready' }] as const;
+                      nextStatuses[engine] = { state: 'online', detail: 'Local ONNX CPU runtime ready' };
+                      continue;
                   }
                   if (browserState === 'warming') {
-                      return [engine, { state: 'starting', detail: 'Preparing local ONNX CPU runtime...' }] as const;
+                      nextStatuses[engine] = { state: 'starting', detail: 'Preparing local ONNX CPU runtime...' };
+                      continue;
                   }
                   if (browserState === 'suspended') {
-                      return [engine, { state: 'standby', detail: 'Local ONNX CPU runtime suspended (auto-resume on generate)' }] as const;
+                      nextStatuses[engine] = { state: 'standby', detail: 'Local ONNX CPU runtime suspended (auto-resume on generate)' };
+                      continue;
                   }
-                  return [engine, { state: 'standby', detail: 'Local ONNX CPU runtime idle' }] as const;
+                  nextStatuses[engine] = { state: 'standby', detail: 'Local ONNX CPU runtime idle' };
+                  continue;
               }
-              const status = await probeRuntimeStatus(engine);
-              if (
-                  managedActiveEngine &&
-                  engine !== managedActiveEngine &&
-                  status.state === 'offline'
-              ) {
-                  return [engine, { state: 'standby', detail: 'Standby (auto-start on switch)' }] as const;
+              const status = toRuntimeStatus(engine, payload.engines?.[engine]);
+              if (managedActiveEngine && engine !== managedActiveEngine && status.state === 'offline') {
+                  nextStatuses[engine] = { state: 'standby', detail: 'Standby (auto-start on switch)' };
+                  continue;
               }
-              return [engine, status] as const;
-          })
-      );
-
-      setTtsRuntimeStatus(
-          ENGINE_ORDER.reduce((acc, engine) => {
-              acc[engine] = statuses.find(([name]) => name === engine)?.[1] || { state: 'offline', detail: 'Unknown' };
-              return acc;
-          }, {} as Record<GenerationSettings['engine'], EngineRuntimeStatus>)
-      );
-
-  };
+              nextStatuses[engine] = status;
+          }
+          applyRuntimeStatusMap(nextStatuses, { broadcast: options?.broadcast !== false });
+      })()
+        .catch((error) => {
+            runtimePollActiveUntilRef.current = Math.max(
+              runtimePollActiveUntilRef.current,
+              Date.now() + Math.max(RUNTIME_STATUS_ACTIVE_POLL_MS * 3, 15000)
+            );
+            throw error;
+        })
+        .finally(() => {
+            runtimePollRefreshInFlightRef.current = null;
+        });
+      runtimePollRefreshInFlightRef.current = inFlight;
+      return inFlight;
+  }, [applyRuntimeStatusMap, isLimitReached, managedActiveEngine, mediaBackendUrl, toRuntimeStatus]);
 
   const waitForRuntimeOnline = async (engine: GenerationSettings['engine'], timeoutMs: number): Promise<boolean> => {
       const started = Date.now();
@@ -2296,6 +2340,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           } catch (switchError: any) {
               const detail = String(switchError?.message || switchError || '').toLowerCase();
               if (
+                  detail.includes('x-admin-unlock') ||
+                  detail.includes('admin-unlock') ||
+                  detail.includes('admin session unlock')
+              ) {
+                  throw new Error(`${engineLabel} runtime start is admin-locked. Open Settings > Admin and unlock the session, then retry.`);
+              }
+              if (
                   detail.includes('unreachable') ||
                   detail.includes('fetch failed') ||
                   detail.includes('failed to fetch') ||
@@ -2369,26 +2420,19 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       try {
           const health = await checkMediaBackendHealth(mediaBackendUrl);
           const ffmpegMissing = !health.ffmpeg?.available;
-          const llvcError = Boolean(health.voiceTransfer?.error);
           const whisperError = Boolean(health.whisper?.error);
-          const separationError = Boolean(health.sourceSeparation?.enabled && !health.sourceSeparation?.available);
-          const hasSubsystemError = ffmpegMissing || llvcError || whisperError || separationError;
+          const hasSubsystemError = ffmpegMissing || whisperError;
           const severity: HealthSeverity = ffmpegMissing || !health.ok
             ? 'error'
             : hasSubsystemError
               ? 'warn'
               : 'ok';
-          const separationState = health.sourceSeparation?.enabled
-            ? (health.sourceSeparation?.available ? 'Separation Model Ready' : 'Separation Model Error')
-            : 'Separation Disabled';
           const languageHint = Array.isArray(health.whisper?.supportedLanguages)
             ? health.whisper?.supportedLanguages.join('/')
             : 'n/a';
           const summary = [
               health.ffmpeg?.available ? 'FFmpeg OK' : 'FFmpeg Missing',
-              health.voiceTransfer?.error ? 'Voice Transfer Error' : 'Voice Transfer Ready',
               health.whisper?.error ? 'Whisper Error' : `Whisper ${health.whisper?.loaded ? 'Loaded' : 'Idle'} (${languageHint})`,
-              separationState,
           ].join(' | ');
           setBackendHealth({ ok: Boolean(health.ok) && !ffmpegMissing, summary: sanitizeUiText(summary), severity });
       } catch (e: any) {
@@ -2402,32 +2446,21 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       }
   };
 
-  const refreshLlvcModels = async (silent: boolean = false) => {
-      setIsLoadingLlvcModels(true);
-      try {
-          const payload = await listVoiceTransferModels(mediaBackendUrl);
-          setVoiceTransferModels(payload.models);
-          setSettings(prev => {
-              const preferred = prev.voiceModel && payload.models.includes(prev.voiceModel) ? prev.voiceModel : '';
-              const nextModel = preferred || payload.currentModel || payload.models[0] || '';
-              return { ...prev, voiceModel: nextModel };
-          });
-      } catch (e: any) {
-          setVoiceTransferModels([]);
-          if (!silent) {
-              showToast(e?.message || 'Failed to load voice transfer models', 'error');
-          }
-      } finally {
-          setIsLoadingLlvcModels(false);
-      }
-  };
-
   const prepareKokoroExecution = useCallback(async (
       context: 'studio' | 'preview',
       voiceId: string,
       speed: number,
-      signal?: AbortSignal
+      options?: {
+          signal?: AbortSignal;
+          preferBrowserExecution?: boolean;
+      }
   ): Promise<{ runtimeUrl: string; catalog: VoiceOption[]; syncedVoiceId?: string }> => {
+      const signal = options?.signal;
+      const preferBrowserExecution = options?.preferBrowserExecution;
+      const normalizedWarmupVoiceId = getValidVoiceIdForEngine(
+          'KOKORO',
+          String(voiceId || DEFAULT_KOKORO_VOICE_ID)
+      );
       if (isLimitReached && !hasUnlimitedAccess) {
           if (isBrowserKokoroExecutionEnabled()) {
               const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
@@ -2444,7 +2477,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           throw new Error(access.detail || 'Sign in again to enable AI/TTS requests.');
       }
 
-      const useBrowserKokoro = shouldUseBrowserKokoroExecution('KOKORO', context);
+      const useBrowserKokoro = shouldUseBrowserKokoroExecution('KOKORO', context) && preferBrowserExecution !== false;
       if (!useBrowserKokoro) {
           if (isBrowserKokoroExecutionEnabled()) {
               const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
@@ -2458,7 +2491,10 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                       KOKORO: { state: 'checking', detail: 'Checking Kokoro runtime...' },
                   }
           ));
-          return await ensureEngineOnlineRef.current('KOKORO', { silent: true, syncVoiceId: voiceId });
+          return await ensureEngineOnlineRef.current('KOKORO', {
+              silent: true,
+              syncVoiceId: normalizedWarmupVoiceId,
+          });
       }
 
       setManagedActiveEngine('KOKORO');
@@ -2471,7 +2507,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
           await kokoroBrowserRuntime.ensureReady({
               backendBaseUrl: mediaBackendUrl,
-              voiceId,
+              voiceId: normalizedWarmupVoiceId,
               speed,
               ...(signal ? { signal } : {}),
           });
@@ -2482,7 +2518,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           return {
               runtimeUrl: settings.kokoroTtsServiceUrl || FALLBACK_RUNTIME_URLS.KOKORO,
               catalog: getEngineVoiceCatalog('KOKORO'),
-              syncedVoiceId: voiceId,
+              syncedVoiceId: normalizedWarmupVoiceId,
           };
       } catch (error: any) {
           if (error?.name === 'AbortError') {
@@ -2506,6 +2542,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       mediaBackendUrl,
       refreshTtsAccessState,
       settings.kokoroTtsServiceUrl,
+      getValidVoiceIdForEngine,
   ]);
 
   // --- Effects ---
@@ -2790,45 +2827,189 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   }, [hasSessionIdentity, mediaBackendUrl, refreshTtsAccessState, user.uid, user.userId, user.email]);
 
   useEffect(() => {
-      if (activeTab === Tab.LAB && labMode === 'COVERS') {
-          void refreshBackendHealth(true);
-          void refreshLlvcModels(true);
+      const busy = isGenerating || Boolean(engineSwitchInProgress);
+      const now = Date.now();
+      if (busy) {
+          runtimePollActiveUntilRef.current = Math.max(
+            runtimePollActiveUntilRef.current,
+            now + RUNTIME_STATUS_ACTIVE_POLL_MS
+          );
+      } else if (runtimePollWasBusyRef.current) {
+          runtimePollCooldownUntilRef.current = Math.max(
+            runtimePollCooldownUntilRef.current,
+            now + RUNTIME_STATUS_COOLDOWN_WINDOW_MS
+          );
       }
-  }, [activeTab, labMode, mediaBackendUrl]);
+      runtimePollWasBusyRef.current = busy;
+  }, [engineSwitchInProgress, isGenerating]);
 
   useEffect(() => {
-      const tick = async () => {
-          if (isGenerating || Boolean(engineSwitchInProgress)) return;
-          if (!hasSessionIdentity) {
-              setTtsRuntimeStatus((prev) =>
-                  ENGINE_ORDER.reduce((acc, engine) => {
-                      acc[engine] =
-                          prev[engine]?.state === 'standby' && prev[engine]?.detail === 'Sign in to check runtime status.'
-                              ? prev[engine]
-                              : { state: 'standby', detail: 'Sign in to check runtime status.' };
-                      return acc;
-                  }, {} as Record<GenerationSettings['engine'], EngineRuntimeStatus>)
-              );
+      const tabId = runtimePollTabIdRef.current;
+      const coordinationAvailable = isRuntimePollCoordinationAvailable();
+      const applySnapshot = () => {
+          if (!coordinationAvailable) return;
+          if (!hasSessionIdentity) return;
+          const snapshot = readRuntimePollSnapshot<Record<GenerationSettings['engine'], EngineRuntimeStatus>>();
+          if (!snapshot || snapshot.tabId === tabId) return;
+          const payload = snapshot.payload;
+          if (!payload || typeof payload !== 'object') return;
+          const nextStatuses = {} as Record<GenerationSettings['engine'], EngineRuntimeStatus>;
+          for (const engine of ENGINE_ORDER) {
+              const row = payload[engine];
+              nextStatuses[engine] = row && typeof row === 'object'
+                ? {
+                    state: normalizeEngineRuntimeState((row as any).state, 'offline'),
+                    detail: sanitizeUiText(String((row as any).detail || 'Runtime status unavailable.')) || 'Runtime status unavailable.',
+                  }
+                : { state: 'offline', detail: 'Runtime status unavailable.' };
+          }
+          setTtsRuntimeStatus(nextStatuses);
+      };
+      const refreshLeadership = () => {
+          const previous = runtimePollIsLeaderRef.current;
+          if (!hasSessionIdentity || typeof document === 'undefined' || document.visibilityState !== 'visible') {
+              runtimePollIsLeaderRef.current = false;
+              if (previous) setRuntimePollLeaderVersion((value) => value + 1);
               return;
           }
-          await Promise.all([refreshTtsRuntimeStatus(), refreshTtsAccessState()]);
+          const nextLeader = coordinationAvailable
+            ? renewRuntimePollLeadership(
+                tabId,
+                Date.now(),
+                RUNTIME_STATUS_LEADER_LEASE_MS
+              )
+            : true;
+          runtimePollIsLeaderRef.current = nextLeader;
+          if (previous !== nextLeader) {
+              setRuntimePollLeaderVersion((value) => value + 1);
+          }
       };
-      void tick();
-      const interval = setInterval(() => {
-          void tick();
-      }, 90000);
-      return () => clearInterval(interval);
+
+      refreshLeadership();
+      applySnapshot();
+      const heartbeatId = coordinationAvailable
+        ? window.setInterval(refreshLeadership, RUNTIME_STATUS_LEADER_HEARTBEAT_MS)
+        : null;
+      const onStorage = (event: StorageEvent) => {
+          if (!coordinationAvailable) return;
+          if (event.key === RUNTIME_POLL_LEADER_KEY) {
+              refreshLeadership();
+              return;
+          }
+          if (event.key === RUNTIME_POLL_SNAPSHOT_KEY) {
+              applySnapshot();
+          }
+      };
+      const onVisibility = () => {
+          refreshLeadership();
+          if (!hasSessionIdentity || typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+          if (!runtimePollIsLeaderRef.current) {
+              applySnapshot();
+              return;
+          }
+          runtimePollCooldownUntilRef.current = Math.max(
+            runtimePollCooldownUntilRef.current,
+            Date.now() + RUNTIME_STATUS_COOLDOWN_POLL_MS
+          );
+          void refreshTtsRuntimeStatus();
+      };
+      if (coordinationAvailable) {
+          window.addEventListener('storage', onStorage);
+      }
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('focus', onVisibility);
+      onVisibility();
+      return () => {
+          if (heartbeatId !== null) {
+              window.clearInterval(heartbeatId);
+          }
+          if (coordinationAvailable) {
+              window.removeEventListener('storage', onStorage);
+          }
+          document.removeEventListener('visibilitychange', onVisibility);
+          window.removeEventListener('focus', onVisibility);
+          if (coordinationAvailable) {
+              releaseRuntimePollLeadership(tabId);
+          }
+      };
+  }, [hasSessionIdentity, refreshTtsRuntimeStatus]);
+
+  useEffect(() => {
+      if (!hasSessionIdentity) {
+          setTtsRuntimeStatus((prev) =>
+            ENGINE_ORDER.reduce((acc, engine) => {
+                acc[engine] =
+                  prev[engine]?.state === 'standby' && prev[engine]?.detail === 'Sign in to check runtime status.'
+                    ? prev[engine]
+                    : { state: 'standby', detail: 'Sign in to check runtime status.' };
+                return acc;
+            }, {} as Record<GenerationSettings['engine'], EngineRuntimeStatus>)
+          );
+          return () => {};
+      }
+
+      let cancelled = false;
+      let timerId: number | null = null;
+
+      const scheduleNext = (delayMs: number) => {
+          if (cancelled) return;
+          if (timerId !== null) {
+              window.clearTimeout(timerId);
+              timerId = null;
+          }
+          if (delayMs <= 0) return;
+          timerId = window.setTimeout(() => {
+              void runTick();
+          }, delayMs);
+      };
+
+      const runTick = async () => {
+          if (cancelled) return;
+          const now = Date.now();
+          const isVisible = typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
+          const mode = resolveRuntimePollMode({
+              nowMs: now,
+              isBusy: isGenerating || Boolean(engineSwitchInProgress),
+              activeUntilMs: runtimePollActiveUntilRef.current,
+              cooldownUntilMs: runtimePollCooldownUntilRef.current,
+              hasSessionIdentity,
+              isVisible,
+              isLeader: runtimePollIsLeaderRef.current,
+          });
+          if (mode === 'none') return;
+          try {
+              await refreshTtsRuntimeStatus();
+          } catch {
+              // Keep polling to preserve runtime indicator continuity during transient failures.
+          }
+          const nextDelay = mode === 'active' ? RUNTIME_STATUS_ACTIVE_POLL_MS : RUNTIME_STATUS_COOLDOWN_POLL_MS;
+          scheduleNext(nextDelay);
+      };
+
+      void runTick();
+      return () => {
+          cancelled = true;
+          if (timerId !== null) {
+              window.clearTimeout(timerId);
+          }
+      };
   }, [
-      hasUnlimitedAccess,
-      isLimitReached,
-      settings.geminiTtsServiceUrl,
-      settings.kokoroTtsServiceUrl,
-      managedActiveEngine,
-      isGenerating,
-      hasSessionIdentity,
       engineSwitchInProgress,
-      refreshTtsAccessState,
+      hasSessionIdentity,
+      isGenerating,
+      runtimePollLeaderVersion,
+      refreshTtsRuntimeStatus,
   ]);
+
+  useEffect(() => {
+      if (!hasSessionIdentity) return () => {};
+      const keepAliveId = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+          if (!runtimePollIsLeaderRef.current) return;
+          void refreshTtsAccessState();
+      }, RUNTIME_STATUS_ACCESS_KEEPALIVE_MS);
+      return () => window.clearInterval(keepAliveId);
+  }, [hasSessionIdentity, refreshTtsAccessState]);
 
   useEffect(() => {
       if (settings.engine !== 'KOKORO') return;
@@ -2870,9 +3051,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                       ...prev,
                       KOKORO: { state: 'starting', detail: 'Preparing local ONNX CPU runtime...' },
                   }));
+                  const warmupVoiceId = getValidVoiceIdForEngine(
+                      'KOKORO',
+                      settings.voiceId || DEFAULT_KOKORO_VOICE_ID
+                  );
                   await kokoroBrowserRuntime.ensureReady({
                       backendBaseUrl: mediaBackendUrl,
-                      voiceId: settings.voiceId || DEFAULT_KOKORO_VOICE_ID,
+                      voiceId: warmupVoiceId,
                       speed: 1.0,
                   });
                   if (cancelled) return;
@@ -2880,8 +3065,15 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                       ...prev,
                       KOKORO: { state: 'online', detail: 'Local ONNX CPU runtime ready' },
                   }));
-              } catch {
-                  // Best-effort Studio warmup. Generation flow still falls back to normal runtime prep.
+              } catch (error: any) {
+                  if (cancelled) return;
+                  setTtsRuntimeStatus((prev) => ({
+                      ...prev,
+                      KOKORO: {
+                          state: 'standby',
+                          detail: error?.message || 'Local ONNX CPU runtime warmup failed. Auto-resume on generate.',
+                      },
+                  }));
               }
           })();
       }, 1200);
@@ -2897,6 +3089,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       isLimitReached,
       mediaBackendUrl,
       settings.voiceId,
+      getValidVoiceIdForEngine,
   ]);
 
   useEffect(() => {
@@ -3036,8 +3229,10 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           const activeQueueItem = activeQueueItemId
               ? queueState?.items.find((item) => item.id === activeQueueItemId) || null
               : null;
-          const expectedEngine = String(activeQueueItem?.settingsSnapshot.engine || settings.engine || '').trim().toUpperCase();
-          const detailEngine = String(detail.engine || '').trim().toUpperCase();
+          const expectedEngine = normalizeEngineToken(activeQueueItem?.settingsSnapshot.engine || settings.engine || 'GEM');
+          const detailEngine = String(detail.engine || '').trim()
+            ? normalizeEngineToken(detail.engine, expectedEngine)
+            : '';
           if (detailEngine && expectedEngine && detailEngine !== expectedEngine) return;
           const detailJobId = String(detail.jobId || '').trim();
           const activeJobId = String(activeGatewayJobIdRef.current || '').trim();
@@ -3101,8 +3296,10 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           const activeQueueItem = activeQueueItemId
               ? queueState?.items.find((item) => item.id === activeQueueItemId) || null
               : null;
-          const expectedEngine = String(activeQueueItem?.settingsSnapshot.engine || settings.engine || '').trim().toUpperCase();
-          const detailEngine = String(detail.engine || '').trim().toUpperCase();
+          const expectedEngine = normalizeEngineToken(activeQueueItem?.settingsSnapshot.engine || settings.engine || 'GEM');
+          const detailEngine = String(detail.engine || '').trim()
+            ? normalizeEngineToken(detail.engine, expectedEngine)
+            : '';
           if (detailEngine && expectedEngine && detailEngine !== expectedEngine) return;
           const index = Number(detail.index);
           const audioBase64 = String(detail.audioBase64 || '').trim();
@@ -3117,13 +3314,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           setLiveAudioChunks((prev) => {
               const next = [
                   ...prev,
-                  {
-                      jobId: detailJobId,
-                      index: Math.round(index),
-                      engine: detailEngine || String(settings.engine || 'GEM'),
-                      contentType: String(detail.contentType || 'audio/wav'),
-                      durationMs: Number(detail.durationMs || 0),
-                      textChars: Number(detail.textChars || 0),
+                      {
+                          jobId: detailJobId,
+                          index: Math.round(index),
+                          engine: (detailEngine || normalizeEngineToken(settings.engine, 'GEM')),
+                          contentType: String(detail.contentType || 'audio/wav'),
+                          durationMs: Number(detail.durationMs || 0),
+                          textChars: Number(detail.textChars || 0),
                       traceId: String(detail.traceId || ''),
                       audioBase64,
                   },
@@ -3198,7 +3395,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   useEffect(() => {
       return () => {
-          if (llvcCoverUrl) URL.revokeObjectURL(llvcCoverUrl);
           if (renderedDubVideoUrl) URL.revokeObjectURL(renderedDubVideoUrl);
           if (dubbingJobResultUrl) URL.revokeObjectURL(dubbingJobResultUrl);
           if (dubbingReportUrl) URL.revokeObjectURL(dubbingReportUrl);
@@ -3209,7 +3405,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
               dubbingStemsRef.current = null;
           }
       };
-  }, [llvcCoverUrl, renderedDubVideoUrl, dubbingJobResultUrl, dubbingReportUrl, resetDubbingLivePlayback]);
+  }, [renderedDubVideoUrl, dubbingJobResultUrl, dubbingReportUrl, resetDubbingLivePlayback]);
 
   useEffect(() => {
       document.body.classList.toggle('theme-dark', resolvedTheme === 'dark');
@@ -3346,7 +3542,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   }, []);
 
   const deferredAnalysisText = useDeferredValue(
-    activeTab === Tab.STUDIO ? text : (activeTab === Tab.DUBBING ? dubScript : '')
+    activeTab === Tab.STUDIO ? text : (false ? dubScript : '')
   );
 
   // Auto-detect language and speakers in text (Studio Mode AND Dubbing Mode)
@@ -3673,13 +3869,14 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       });
 
       try {
+          const normalizedQueueEngine = normalizeEngineToken(item.settingsSnapshot.engine, 'GEM');
           let wavBlob: Blob;
           if (String(item.jobId || '').trim()) {
               const queuedResult = await pollTtsGatewayJobForAudio({
                   baseUrl: resolveMediaBackendUrl(item.settingsSnapshot),
                   jobId: item.jobId || '',
-                  runtimeLabel: getEngineDisplayName(item.settingsSnapshot.engine),
-                  engine: item.settingsSnapshot.engine,
+                  runtimeLabel: getEngineDisplayName(normalizedQueueEngine),
+                  engine: normalizedQueueEngine,
                   signal: controller.signal,
               });
               const decoded = await getAudioContext().decodeAudioData(queuedResult.audioBytes.slice(0));
@@ -3850,16 +4047,20 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           }
           syncRuntimeBlockedStateFromError(settings.engine, error);
           generationFailureBurstRef.current += 1;
+          const queueFailureMessage = toUserFriendlySystemMessage(
+              error?.message || 'Queue generation failed. Check runtime health and retry.',
+              'Queue generation failed. Check runtime health and retry.'
+          );
           emit('generation.failed', {
               title: 'Generation Failure',
-              message: error?.message || 'Queue generation failed. Check runtime health and retry.',
+              message: queueFailureMessage,
               dedupeKey: 'generation-failed-main',
               action: {
                   label: 'Open Settings',
                   onClick: () => setShowSettings(true),
               },
           });
-          showToast(error?.message || 'Queue generation failed.', 'error');
+          showToast(queueFailureMessage || 'Queue generation failed.', 'error');
       }
   }, [
       emit,
@@ -3869,6 +4070,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       settings,
       showToast,
       text,
+      toUserFriendlySystemMessage,
   ]);
 
   const retryStudioQueueItem = useCallback((itemId: string) => {
@@ -3981,10 +4183,20 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       const studioSettings = normalizeSettings(settingsOverride || settings);
       const multiSpeakerEnabled = studioSettings.multiSpeakerEnabled !== false;
       const preferBrowserKokoro = shouldUseBrowserKokoro(studioSettings.engine, 'studio');
-      setLiveProgress(14, preferBrowserKokoro ? 'Preparing local ONNX CPU runtime...' : `Checking ${studioSettings.engine} runtime...`);
+      const runtimePrepStage = studioSettings.engine === 'KOKORO'
+          ? (
+              preferBrowserKokoro
+                ? 'Preparing local ONNX CPU runtime...'
+                : 'Using Basic backend runtime to keep UI responsive...'
+            )
+          : `Checking ${studioSettings.engine} runtime...`;
+      setLiveProgress(14, runtimePrepStage);
       let engineState: { runtimeUrl: string; catalog: VoiceOption[]; syncedVoiceId?: string };
       if (studioSettings.engine === 'KOKORO') {
-          engineState = await prepareKokoroExecution('studio', studioSettings.voiceId, studioSettings.speed, signal);
+          engineState = await prepareKokoroExecution('studio', studioSettings.voiceId, studioSettings.speed, {
+              preferBrowserExecution: preferBrowserKokoro,
+              ...(signal ? { signal } : {}),
+          });
       } else {
           engineState = await ensureEngineOnline(studioSettings.engine, { silent: true, syncVoiceId: studioSettings.voiceId, requireAccess: true });
       }
@@ -4028,7 +4240,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           generationSettings,
           'speech',
           signal,
-          { context: 'studio', preferLiveChunks: true }
+          { context: 'studio', preferLiveChunks: true, preferBrowserKokoro: preferBrowserKokoro }
       );
       if (browserKokoro) {
           const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
@@ -4107,9 +4319,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       } else {
           syncRuntimeBlockedStateFromError(settings.engine, e);
           generationFailureBurstRef.current += 1;
+          const failureMessage = toUserFriendlySystemMessage(
+              e?.message || 'Generation failed. Check runtime health and retry.',
+              'Generation failed. Check runtime health and retry.'
+          );
           emit('generation.failed', {
               title: 'Generation Failure',
-              message: e.message || 'Generation failed. Check runtime health and retry.',
+              message: failureMessage,
               dedupeKey: 'generation-failed-main',
               action: {
                   label: 'Open Settings',
@@ -4811,7 +5027,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                           patchDubbingUiState({
                               phase: 'running',
                               progress: safeProgress,
-                              stage: `${stageLabel} (${index + 1}/${queue.length}) • ${speakerToken} • ${qosToken}`,
+                              stage: `${stageLabel} (${index + 1}/${queue.length}) â€¢ ${speakerToken} â€¢ ${qosToken}`,
                               error: '',
                           });
                       }
@@ -4934,8 +5150,8 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   // --- PROOFREADER ---
   const handleProofread = async (mode: 'grammar' | 'flow' | 'creative' | 'novel' = 'flow') => {
-      const currentText = activeTab === Tab.DUBBING ? dubScript : text;
-      const setFn = activeTab === Tab.DUBBING ? setDubScript : setText;
+      const currentText = false ? dubScript : text;
+      const setFn = false ? setDubScript : setText;
       
       if (!currentText || !currentText.trim()) return showToast("Enter text to proofread", "info");
       
@@ -4977,9 +5193,78 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           setIsAiWriting(false);
       }
   };
+
+  const handleStudioImportFiles = useCallback(async (incoming: FileList | File[] | null | undefined) => {
+      const files = Array.from(incoming || []).filter((file): file is File => Boolean(file));
+      if (files.length <= 0) return;
+      setIsStudioImporting(true);
+      try {
+          const settled = await Promise.allSettled(
+              files.map(async (file) => {
+                  const extracted = await extractNovelTextFromFile(mediaBackendUrl, file, 'auto');
+                  return { file, extracted };
+              })
+          );
+
+          const importedChunks: string[] = [];
+          const failures: string[] = [];
+          let aiFallbackCount = 0;
+
+          for (const item of settled) {
+              if (item.status === 'fulfilled') {
+                  const fileName = String(item.value.file.name || 'Imported File').trim() || 'Imported File';
+                  const rawText = String(item.value.extracted.rawText || '').trim();
+                  if (!rawText) {
+                      failures.push(`${fileName}: empty text`);
+                      continue;
+                  }
+                  if (item.value.extracted.diagnostics?.usedAiFallback) {
+                      aiFallbackCount += 1;
+                  }
+                  importedChunks.push(`===== ${fileName} =====\n${rawText}`);
+              } else {
+                  const reason = item.reason as { message?: string } | undefined;
+                  const message = toUserFriendlySystemMessage(reason?.message || 'Import failed', 'Import failed');
+                  failures.push(message);
+              }
+          }
+
+          if (importedChunks.length <= 0) {
+              throw new Error(failures[0] || 'No readable text was extracted from the selected files.');
+          }
+
+          const mergedImport = importedChunks.join('\n\n');
+          setText((previous) => {
+              const current = String(previous || '').trim();
+              return current ? `${current}\n\n${mergedImport}` : mergedImport;
+          });
+          setStudioEditorMode('raw');
+
+          showToast(
+              `Imported ${importedChunks.length}/${files.length} file(s)${aiFallbackCount > 0 ? `, AI extracted ${aiFallbackCount}` : ''}.`,
+              'success'
+          );
+
+          if (failures.length > 0) {
+              showToast(`Skipped ${failures.length} file(s): ${failures[0]}`, 'info');
+          }
+      } catch (error: any) {
+          showToast(toUserFriendlySystemMessage(error?.message || 'Import failed.', 'Import failed.'), 'error');
+      } finally {
+          setIsStudioImporting(false);
+      }
+  }, [mediaBackendUrl, showToast, toUserFriendlySystemMessage]);
+
+  const handleStudioImportInputChange = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
+      const files = event.target.files;
+      if (files && files.length > 0) {
+          void handleStudioImportFiles(files);
+      }
+      event.target.value = '';
+  }, [handleStudioImportFiles]);
   
   const handleTranslate = async () => {
-      const isDubbing = activeTab === Tab.DUBBING;
+      const isDubbing = false;
       const currentText = isDubbing ? dubScript : text;
       const setFn = isDubbing ? setDubScript : setText;
       
@@ -4998,28 +5283,165 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
       }
   };
 
-  const handleChatSubmit = async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!chatInput.trim()) return;
-      
-      const userText = chatInput;
-      setChatHistory(prev => [...prev, { role: 'user', text: userText }]);
-      setChatInput('');
+  const normalizeAssistantEditorDraft = useCallback((raw: string): string => {
+      const normalized = String(raw || '').replace(/\r\n/g, '\n').trim();
+      if (!normalized) return '';
+
+      const fenced = normalized.match(/^```(?:[a-z0-9_-]+)?\s*([\s\S]*?)```$/i);
+      const content = fenced ? String(fenced[1] || '') : normalized;
+      return content.trim();
+  }, []);
+
+  const applyAssistantDraftToEditor = useCallback((rawDraft: string, mode: AssistantApplyMode): boolean => {
+      const nextDraft = normalizeAssistantEditorDraft(rawDraft);
+      if (!nextDraft) return false;
+
+      setText((previous) => {
+          const current = String(previous || '');
+          if (mode === 'replace' || !current.trim()) return nextDraft;
+          const joiner = current.endsWith('\n') ? '\n' : '\n\n';
+          return `${current}${joiner}${nextDraft}`;
+      });
+      setStudioEditorMode('raw');
+      return true;
+  }, [normalizeAssistantEditorDraft]);
+
+  const handleAssistantRequest = useCallback(async (
+      requestText: string,
+      options: AssistantRequestOptions = {}
+  ) => {
+      const userText = String(requestText || '').trim();
+      if (!userText) return;
+
+      const applyToEditor = options.applyToEditor ?? assistantAutoApply;
+      const applyMode = options.applyMode ?? assistantApplyMode;
+      const historyText = String(options.historyText || userText);
+
+      setChatHistory((prev) => [...prev, { role: 'user', text: historyText }]);
       setIsChatLoading(true);
-      
-      const context = activeTab === Tab.DUBBING ? dubScript : text;
-      
+
+      const context = false ? dubScript : text;
+
       try {
           const response = await generateTextContent(userText, context, settings);
-          setChatHistory(prev => [...prev, { role: 'ai', text: sanitizeUiText(response) }]);
+          const sanitizedResponse = sanitizeUiText(response);
+          setLastAssistantDraft(sanitizedResponse);
+          setChatHistory((prev) => [...prev, { role: 'ai', text: sanitizedResponse }]);
+
+          if (applyToEditor) {
+              const applied = applyAssistantDraftToEditor(sanitizedResponse, applyMode);
+              if (applied) {
+                  showToast(
+                      applyMode === 'append'
+                          ? 'Assistant appended content to the editor.'
+                          : 'Assistant replaced editor content.',
+                      'success'
+                  );
+              }
+          }
       } catch (e: any) {
           syncRuntimeBlockedStateFromError(settings.engine, e);
           const message = sanitizeUiText(e?.message || 'Assistant request failed.');
-          setChatHistory(prev => [...prev, { role: 'ai', text: `[Assistant error] ${message}` }]);
+          setChatHistory((prev) => [...prev, { role: 'ai', text: `[Assistant error] ${message}` }]);
           showToast(message, 'error');
       } finally {
           setIsChatLoading(false);
       }
+  }, [
+      assistantApplyMode,
+      assistantAutoApply,
+      applyAssistantDraftToEditor,
+      settings,
+      showToast,
+      text,
+      dubScript,
+  ]);
+
+  const assistantQuickActions = useMemo<AssistantQuickAction[]>(() => ([
+      {
+          id: 'continue',
+          label: 'Continue',
+          prompt: 'Continue the current script from the exact ending. Keep the same language, tone, and speaker format. Output only the new lines.',
+          applyToEditor: true,
+          applyMode: 'append',
+          requiresContext: true,
+      },
+      {
+          id: 'rewrite',
+          label: 'Rewrite',
+          prompt: 'Rewrite the full script to sound more cinematic and emotionally engaging while preserving intent. Keep it production-ready. Output script only.',
+          applyToEditor: true,
+          applyMode: 'replace',
+          requiresContext: true,
+      },
+      {
+          id: 'tighten',
+          label: 'Tighten',
+          prompt: 'Condense the script by around 25% while keeping the core meaning and emotional beat. Output script only.',
+          applyToEditor: true,
+          applyMode: 'replace',
+          requiresContext: true,
+      },
+      {
+          id: 'dialogue',
+          label: 'Add Dialogue',
+          prompt: 'Add a short dialogue beat (4-6 lines) that increases conflict and clarity. Keep speaker names consistent. Output only the new lines.',
+          applyToEditor: true,
+          applyMode: 'append',
+          requiresContext: true,
+      },
+      {
+          id: 'hook',
+          label: 'Hook',
+          prompt: 'Write a strong opening hook for a voice-over script in 3-5 lines. Make it instantly attention-grabbing and narratable.',
+          applyToEditor: true,
+          applyMode: 'replace',
+      },
+      {
+          id: 'guide',
+          label: 'Guide Me',
+          prompt: 'Review the current script and provide concise writing guidance with sections: Hook, Pacing, Emotion, Voice, and Next Revision Step. Include one improved sample paragraph.',
+          applyToEditor: false,
+          applyMode: 'append',
+          requiresContext: true,
+      },
+  ]), []);
+
+  const handleAssistantQuickAction = useCallback((action: AssistantQuickAction) => {
+      if (action.requiresContext && !text.trim()) {
+          showToast('Write or import script text first so the assistant has context.', 'info');
+          return;
+      }
+
+      void handleAssistantRequest(action.prompt, {
+          applyToEditor: action.applyToEditor,
+          applyMode: action.applyMode,
+          historyText: `Quick action: ${action.label}`,
+      });
+  }, [handleAssistantRequest, showToast, text]);
+
+  const handleApplyLastAssistantDraft = useCallback(() => {
+      if (!lastAssistantDraft.trim()) {
+          showToast('No assistant draft available yet.', 'info');
+          return;
+      }
+      const applied = applyAssistantDraftToEditor(lastAssistantDraft, assistantApplyMode);
+      if (applied) {
+          showToast(
+              assistantApplyMode === 'append'
+                  ? 'Last assistant draft appended to the editor.'
+                  : 'Editor replaced with the last assistant draft.',
+              'success'
+          );
+      }
+  }, [applyAssistantDraftToEditor, assistantApplyMode, lastAssistantDraft, showToast]);
+
+  const handleChatSubmit = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const userText = String(chatInput || '').trim();
+      if (!userText) return;
+      setChatInput('');
+      await handleAssistantRequest(userText);
   };
 
   const handleVoiceClone = async () => {
@@ -5060,81 +5482,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           showToast(e.message, "error");
       } finally {
           stopSimulation();
-      }
-  };
-
-  useEffect(() => {
-      if (!llvcSourceFile) {
-          setLlvcSourcePreviewUrl((previous) => {
-              if (previous) URL.revokeObjectURL(previous);
-              return null;
-          });
-          setIsLlvcSourcePlaying(false);
-          llvcSourceMediaRef.current = null;
-          return;
-      }
-      const nextUrl = URL.createObjectURL(llvcSourceFile);
-      setLlvcSourcePreviewUrl((previous) => {
-          if (previous) URL.revokeObjectURL(previous);
-          return nextUrl;
-      });
-      setIsLlvcSourcePlaying(false);
-      return () => {
-          URL.revokeObjectURL(nextUrl);
-      };
-  }, [llvcSourceFile]);
-
-  const isLlvcSourceVideo = useMemo(() => {
-      if (!llvcSourceFile) return false;
-      const mime = String(llvcSourceFile.type || '').toLowerCase();
-      if (mime.startsWith('video/')) return true;
-      return /\.(mp4|mov|m4v|webm|mkv|avi|flv|wmv)$/i.test(llvcSourceFile.name);
-  }, [llvcSourceFile]);
-
-  const handleToggleLlvcSourcePlayback = useCallback(() => {
-      const media = llvcSourceMediaRef.current;
-      if (!media) return;
-      if (media.paused) {
-          media.play().catch(() => {
-              showToast('Cannot play selected source file.', 'error');
-          });
-      } else {
-          media.pause();
-      }
-  }, [showToast]);
-
-  const handleClearLlvcSourceFile = useCallback(() => {
-      const media = llvcSourceMediaRef.current;
-      if (media && !media.paused) media.pause();
-      setIsLlvcSourcePlaying(false);
-      setLlvcSourceFile(null);
-  }, []);
-
-  const handleGenerateLlvcCover = async () => {
-      if (!llvcSourceFile) return showToast('Upload a source audio/video file first.', 'info');
-      if (!settings.voiceModel) return showToast('Select a voice transfer model.', 'info');
-
-      setIsGeneratingLlvcCover(true);
-      try {
-          await loadVoiceTransferModel(mediaBackendUrl, settings.voiceModel);
-          const coverBlob = await convertVoiceTransferCover(mediaBackendUrl, llvcSourceFile, settings.voiceModel, {
-              preset: llvcPreset,
-              pitchShift: llvcPitchShift,
-              f0Method: llvcF0Method,
-              indexRate: llvcIndexRate,
-              filterRadius: llvcFilterRadius,
-              rmsMixRate: llvcRmsMixRate,
-              protect: llvcProtect,
-          });
-
-          if (llvcCoverUrl) URL.revokeObjectURL(llvcCoverUrl);
-          const nextUrl = URL.createObjectURL(coverBlob);
-          setLlvcCoverUrl(nextUrl);
-          showToast('Voice transfer generated.', 'success');
-      } catch (e: any) {
-          showToast(e?.message || 'Voice transfer failed.', 'error');
-      } finally {
-          setIsGeneratingLlvcCover(false);
       }
   };
 
@@ -5276,7 +5623,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   };
   const activeTabLabel = activeTab === Tab.STUDIO
     ? 'Studio'
-    : activeTab === Tab.DUBBING
+    : false
       ? 'Video Dub'
       : activeTab === Tab.CHARACTERS
         ? 'Characters'
@@ -5288,7 +5635,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
             ? 'History'
             : activeTab === Tab.ADMIN
               ? 'Admin'
-              : 'Voice Lab';
+              : 'Studio';
   const contentMaxWidthClass = activeTab === Tab.STUDIO
     ? 'max-w-[1140px]'
     : activeTab === Tab.READER
@@ -5301,6 +5648,12 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           setActiveTab(Tab.STUDIO);
       }
   }, [activeTab, hasAdminConsoleAccess]);
+  useEffect(() => {
+      const activeTabExists = workspaceTabs.some((item) => item.id === activeTab);
+      if (!activeTabExists) {
+          setActiveTab(Tab.STUDIO);
+      }
+  }, [activeTab, workspaceTabs]);
   const isGuestSession =
     !user.email ||
     user.email.toLowerCase() === 'guest@voiceflow.ai' ||
@@ -5346,7 +5699,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
           if (!result.url) throw new Error('Checkout URL is missing.');
           if (Number.isFinite(result.packVf) && Number.isFinite(result.finalAmountInr)) {
               showToast(
-                  `Checkout: ${(result.packVf || 0).toLocaleString()} VF for ₹${(result.finalAmountInr || 0).toLocaleString()}.`,
+                  `Checkout: ${(result.packVf || 0).toLocaleString()} VF for â‚¹${(result.finalAmountInr || 0).toLocaleString()}.`,
                   'info'
               );
           }
@@ -5560,13 +5913,13 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                   const displayPrice = normalizedPlanToken === 'scale' ? item.scaleInr : item.standardInr;
                   return (
                     <option key={packKey} value={packKey}>
-                      {`${item.label} • ${item.vf.toLocaleString()} VF • ₹${displayPrice.toLocaleString()}`}
+                      {`${item.label} â€¢ ${item.vf.toLocaleString()} VF â€¢ â‚¹${displayPrice.toLocaleString()}`}
                     </option>
                   );
                 })}
               </select>
               <div className={`mt-1 text-[10px] ${isDarkUi ? 'text-slate-500' : 'text-gray-500'}`}>
-                Checkout price: ₹{selectedTokenPackPriceInr.toLocaleString()} ({normalizedPlanToken === 'scale' ? 'Scale discount applied' : 'Standard pricing'})
+                Checkout price: â‚¹{selectedTokenPackPriceInr.toLocaleString()} ({normalizedPlanToken === 'scale' ? 'Scale discount applied' : 'Standard pricing'})
               </div>
             </div>
             <div className="mt-2 flex items-center gap-1">
@@ -5881,7 +6234,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                                       } ${(switchLocked || pending || planLockedEngine) ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
                                   >
                                       {engine === 'GEM' && <Sparkles size={18} className={`shrink-0 ${isActive ? 'text-indigo-500' : isDarkUi ? 'text-slate-400' : 'text-gray-400'}`} />}
-                                      {engine === 'GOOD' && <Wand2 size={18} className={`shrink-0 ${isActive ? 'text-blue-500' : isDarkUi ? 'text-slate-400' : 'text-gray-400'}`} />}
                                       {engine === 'NEURAL2' && <Zap size={18} className={`shrink-0 ${isActive ? 'text-amber-500' : isDarkUi ? 'text-slate-400' : 'text-gray-400'}`} />}
                                       {engine === 'KOKORO' && <Cpu size={18} className={`shrink-0 ${isActive ? 'text-cyan-500' : isDarkUi ? 'text-slate-400' : 'text-gray-400'}`} />}
                                       <div className="flex-1 min-w-0">
@@ -6070,6 +6422,12 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
   const usesPhoneStudioDock = activeTab === Tab.STUDIO && isPhone;
   const usesCompactFloatingStudioDock = activeTab === Tab.STUDIO && (isTablet || isDesktop);
+  const studioMainSpacingClass = isPhone ? 'space-y-3' : 'space-y-4';
+  const studioEditorHeightClass = isPhone
+    ? 'min-h-[20.5rem] h-[min(34.5rem,calc(100dvh-13rem))]'
+    : isTablet
+      ? 'min-h-[22rem] h-[min(39.5rem,calc(100dvh-11.5rem))]'
+      : 'min-h-[23rem] h-[min(42rem,calc(100dvh-11rem))]';
   const studioScrollPaddingClass =
     activeTab === Tab.STUDIO
       ? isPhone
@@ -6084,10 +6442,17 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
   const studioFloatingDockVariantClass = isDesktop
     ? 'vf-studio-generate-anchor--desktop'
     : 'vf-studio-generate-anchor--tablet';
+  const studioAssistantPositionClass = isPhone
+    ? 'right-3 items-end'
+    : 'right-4 xl:right-6 items-end';
+  const assistantFabSizeClass = isPhone ? 'w-14 h-14' : 'w-16 h-16';
+  const assistantPanelSizeClass = isPhone
+    ? 'w-[min(23rem,calc(100vw-0.75rem))] h-[min(30rem,calc(100vh-10.5rem))]'
+    : 'w-[min(23rem,calc(100vw-1.5rem))] h-[min(30rem,calc(100vh-8rem))]';
   const studioAssistantBottomClass =
     activeTab === Tab.STUDIO
       ? isPhone
-        ? 'bottom-[calc(env(safe-area-inset-bottom)+8.25rem)]'
+        ? 'bottom-[calc(env(safe-area-inset-bottom)+6.9rem)]'
         : isDesktop
           ? 'bottom-[calc(env(safe-area-inset-bottom)+7.1rem)] xl:bottom-32'
           : 'bottom-[calc(env(safe-area-inset-bottom)+6.25rem)]'
@@ -6265,41 +6630,67 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                     <div className="vf-studio-focus-wrap xl:min-h-[calc(100vh-12rem)] flex items-center justify-center">
                     <div className="vf-studio-grid w-full grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_22rem] gap-5 xl:gap-6 animate-in fade-in duration-300">
                         {/* Editor Section */}
-                        <div ref={studioMainRef} className="vf-studio-main min-w-0 space-y-4">
+                        <div ref={studioMainRef} className={`vf-studio-main min-w-0 ${studioMainSpacingClass}`}>
                             {/* Reduced Height Editor */}
-                            <SectionCard className="vf-editor-shell rounded-3xl overflow-hidden flex flex-col min-h-[23rem] h-[min(42rem,calc(100dvh-11rem))] relative group transition-all hover:shadow-md">
+                            <SectionCard className={`vf-editor-shell rounded-3xl overflow-hidden flex flex-col ${studioEditorHeightClass} relative group transition-all hover:shadow-md`}>
                                 {/* Toolbar */}
-                                <div className={`vf-studio-toolbar px-4 py-3 border-b gap-2 ${isPhone ? 'flex flex-col items-stretch' : 'flex flex-wrap items-start justify-between'}`}>
-                                    <div className="flex flex-wrap items-center gap-1">
-                                        <button onClick={() => setText(t => t + ' [pause] ')} className="vf-toolbar-action p-1.5 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors" title="Insert Pause"><Clock size={14}/> <span className="hidden sm:inline">Pause</span></button>
-                                        <button onClick={() => setText(t => t + ' (Whisper): ')} className="vf-toolbar-action p-1.5 text-xs font-bold rounded-lg flex items-center gap-1 transition-colors" title="Whisper"><Volume2 size={14}/> <span className="hidden sm:inline">Whisper</span></button>
-                                        
-                                        <div className="vf-toolbar-divider"></div>
-                                        
+                                <div className={`vf-studio-toolbar border-b ${isPhone ? 'flex flex-col items-stretch gap-1.5 px-2.5 py-2' : 'flex items-center justify-between gap-2.5 px-3 py-2.5'}`}>
+                                    <div className={`${isPhone ? 'vf-toolbar-primary vf-toolbar-primary--phone flex min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 pr-0.5' : 'vf-toolbar-primary flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pr-2'}`}>
+                                        <button onClick={() => setText(t => t + ' [pause] ')} className="vf-toolbar-action text-xs font-bold transition-colors" title="Insert Pause"><Clock size={14}/> <span className="hidden sm:inline">Pause</span></button>
+                                        <button onClick={() => setText(t => t + ' (Whisper): ')} className="vf-toolbar-action text-xs font-bold transition-colors" title="Whisper"><Volume2 size={14}/> <span className="hidden sm:inline">Whisper</span></button>
+
+                                        {!isPhone && <div className="vf-toolbar-divider"></div>}
+
                                         <ProofreadCluster
                                             isBusy={isAiWriting}
                                             onProofread={(mode) => { void handleProofread(mode); }}
                                             novelLabel="Audio Novel"
                                         />
-                                        
-                                        <div className="vf-toolbar-divider"></div>
+
+                                        {!isPhone && <div className="vf-toolbar-divider"></div>}
 
                                         <button
                                             onClick={() => { setText(''); setGeneratedAudioUrl(null); }}
-                                            className="vf-toolbar-action vf-toolbar-action--danger p-1.5 text-xs font-bold rounded-lg transition-colors"
+                                            className="vf-toolbar-action vf-toolbar-action--danger text-xs font-bold transition-colors"
                                             title="Clear"
                                             aria-label="Clear studio script"
                                         >
                                             <Trash2 size={14}/>
                                         </button>
                                     </div>
-                                    
-                                    <div className={`flex items-center gap-2 ${isPhone ? 'w-full justify-between' : 'ml-auto shrink-0'}`}>
+
+                                    <div className={`vf-toolbar-secondary ${isPhone ? 'w-full justify-start flex-wrap' : 'ml-2 shrink-0'}`}>
                                          {!isPhone && detectedLang && <span className="vf-toolbar-tag text-[10px] font-bold border px-2 py-1 rounded-md uppercase">{detectedLang}</span>}
-                                         <button onClick={() => handleDirectorAI(text, 'audio_drama')} disabled={isAiWriting} className="vf-toolbar-ai text-xs font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5 disabled:opacity-50 transition-colors shadow-sm">
+                                         <button
+                                            type="button"
+                                            onClick={() => studioImportInputRef.current?.click()}
+                                            disabled={isStudioImporting || isAiWriting}
+                                            className="vf-toolbar-action text-xs font-bold disabled:opacity-50 transition-colors"
+                                            title="Import local files (URL import is not supported)"
+                                         >
+                                            {isStudioImporting ? <Loader2 size={13} className="animate-spin" /> : <UploadCloud size={13} />}
+                                            <span>{isStudioImporting ? 'Importing...' : 'Import'}</span>
+                                         </button>
+                                         <button
+                                            type="button"
+                                            onClick={() => setIsChatOpen(true)}
+                                            className="vf-toolbar-action text-xs font-bold transition-colors"
+                                            title="Open creative assistant"
+                                         >
+                                            <Sparkles size={13}/>
+                                            <span>{isPhone ? 'Assist' : 'Assistant'}</span>
+                                         </button>
+                                         <button onClick={() => handleDirectorAI(text, 'audio_drama')} disabled={isAiWriting} className="vf-toolbar-ai text-xs font-bold disabled:opacity-50 transition-colors shadow-sm">
                                             {isAiWriting ? <Loader2 size={13} className="animate-spin"/> : <Wand2 size={13}/>} 
                                             <span>AI Director</span>
                                          </button>
+                                         <input
+                                            ref={studioImportInputRef}
+                                            type="file"
+                                            className="hidden"
+                                            multiple
+                                            onChange={handleStudioImportInputChange}
+                                         />
                                     </div>
                                 </div>
                                 
@@ -6325,7 +6716,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                                     onTranslate={() => { void handleTranslate(); }}
                                 />
 
-                                <div className="vf-editor-footer px-4 sm:px-6 py-3 border-t text-xs flex flex-wrap items-center justify-between gap-3">
+                                <div className={`vf-editor-footer border-t text-xs flex flex-wrap items-center justify-between ${isPhone ? 'px-3 py-2 gap-2' : 'px-4 sm:px-6 py-3 gap-3'}`}>
                                     <div className="flex flex-wrap items-center gap-2">
                                         <span className="vf-editor-count">{text.length} chars</span>
                                         {studioQueueEligible && (
@@ -6414,8 +6805,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                                                     <span className={`text-xs font-bold ${
                                                         settings.engine === 'KOKORO'
                                                           ? 'text-cyan-600'
-                                                          : settings.engine === 'GOOD'
-                                                            ? 'text-blue-600'
                                                           : settings.engine === 'NEURAL2'
                                                             ? 'text-amber-600'
                                                             : 'text-indigo-600'
@@ -6434,8 +6823,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 	                                            <span className={`text-xs font-bold ${
                                                         settings.engine === 'KOKORO'
                                                           ? 'text-cyan-600'
-                                                          : settings.engine === 'GOOD'
-                                                            ? 'text-blue-600'
                                                           : settings.engine === 'NEURAL2'
                                                             ? 'text-amber-600'
                                                             : 'text-indigo-600'
@@ -6923,7 +7310,7 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                                                      <div className="flex-1">
                                                          <h3 className="font-bold text-lg text-gray-900 leading-tight">{char.name}</h3>
                                                          <span className="inline-block mt-1 px-2 py-0.5 rounded-md bg-gray-100 text-[10px] font-bold text-gray-500 uppercase tracking-wide">
-                                                             {char.age || 'Adult'} • {char.gender || 'Unknown'}
+                                                             {char.age || 'Adult'} â€¢ {char.gender || 'Unknown'}
                                                          </span>
                                                      </div>
                                                      
@@ -7194,8 +7581,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                               const isExpanded = expandedHistoryItemKey === itemKey;
                               const historyEngine: GenerationSettings['engine'] = item.engine === 'KOKORO'
                                 ? 'KOKORO'
-                                : item.engine === 'GOOD'
-                                  ? 'GOOD'
                                 : item.engine === 'NEURAL2'
                                   ? 'NEURAL2'
                                   : 'GEM';
@@ -7223,10 +7608,6 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                                         ? isDarkUi
                                           ? 'bg-emerald-500/20 text-emerald-200'
                                           : 'bg-emerald-100 text-emerald-700'
-                                        : historyEngine === 'GOOD'
-                                          ? isDarkUi
-                                            ? 'bg-blue-500/20 text-blue-100'
-                                            : 'bg-blue-100 text-blue-700'
                                         : historyEngine === 'NEURAL2'
                                           ? isDarkUi
                                             ? 'bg-amber-500/20 text-amber-100'
@@ -7318,720 +7699,20 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                     </Suspense>
                 )}
                 
-                {activeTab === Tab.LAB && (
-                     <div className="max-w-2xl mx-auto bg-white p-4 sm:p-6 md:p-8 rounded-3xl shadow-sm border border-gray-200 animate-in fade-in">
-                         {/* ... Lab Content ... */}
-                         <div className="mb-8 flex justify-center">
-                             <div className="flex w-full flex-col rounded-xl bg-gray-100 p-1 sm:w-auto sm:flex-row">
-                                 <button onClick={() => setLabMode('CLONING')} className={`rounded-lg px-6 py-2 text-sm font-bold transition-all ${labMode === 'CLONING' ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500'}`}>Voice Cloning</button>
-                                 <button onClick={() => setLabMode('COVERS')} className={`rounded-lg px-6 py-2 text-sm font-bold transition-all ${labMode === 'COVERS' ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500'}`}>AI Covers (Voice Transfer)</button>
-                             </div>
-                         </div>
-                         {labMode === 'CLONING' && (
-                             <div className="space-y-6">
-                                 <div className="text-center">
-                                     <div className="w-16 h-16 bg-indigo-100 text-indigo-600 rounded-2xl mx-auto flex items-center justify-center mb-4"><Fingerprint size={32}/></div>
-                                     <h2 className="text-xl font-bold">Create a Voice Clone</h2>
-                                     <p className="text-sm text-gray-500 mt-1">Upload a sample to create a digital replica.</p>
-                                 </div>
-                                 
-                                 <div className="grid grid-cols-1 gap-4">
-                                     <div>
-                                         <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Voice Name</label>
-                                         <input 
-                                            value={cloneName} 
-                                            onChange={e => setCloneName(e.target.value)} 
-                                            className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
-                                            placeholder="e.g. My Custom Voice"
-                                         />
-                                     </div>
-                                     <div className="border-2 border-dashed border-gray-200 rounded-xl p-6 text-center hover:bg-gray-50 transition-colors relative cursor-pointer">
-                                         <input type="file" accept="audio/*" onChange={(e) => setUploadVoiceFile(e.target.files?.[0] || null)} className="absolute inset-0 opacity-0 cursor-pointer" />
-                                         {uploadVoiceFile ? (
-                                             <div className="flex items-center justify-center gap-2 text-indigo-600 font-bold">
-                                                 <FileAudio size={20} /> {uploadVoiceFile.name}
-                                             </div>
-                                         ) : (
-                                             <div className="text-gray-400">
-                                                 <UploadCloud size={24} className="mx-auto mb-2"/>
-                                                 <p className="text-xs font-bold">Click to Upload Sample</p>
-                                                 <p className="text-[10px]">WAV or MP3, max 10MB</p>
-                                             </div>
-                                         )}
-                                     </div>
-                                 </div>
-
-                                 <Button fullWidth onClick={handleVoiceClone} disabled={isGenerating}>{isGenerating ? 'Cloning...' : 'Create Clone'}</Button>
-                                 
-                                 <div className="bg-blue-50 p-3 rounded-xl text-xs text-blue-800 flex items-start gap-2">
-                                     <Sparkles size={14} className="shrink-0 mt-0.5"/>
-                                     <span>
-	                                         <strong>Pro Tip:</strong> Voice samples help AI analysis and cast consistency, while playback uses {getEngineDisplayName('GEM')} or {getEngineDisplayName('KOKORO')} voices.
-	                                     </span>
-	                                 </div>
-                             </div>
-                         )}
-                         {labMode === 'COVERS' && (
-                             <div className="space-y-5">
-                                 <div className="text-center">
-                                     <div className="w-16 h-16 bg-purple-100 text-purple-600 rounded-2xl mx-auto flex items-center justify-center mb-4"><Music size={32}/></div>
-                                     <h2 className="text-xl font-bold">AI Covers (Voice Transfer)</h2>
-                                     <p className="text-sm text-gray-500 mt-2">Real voice transfer inference via local media backend.</p>
-                                 </div>
-
-                                 <div className="space-y-2">
-                                     <label className="text-xs font-bold text-gray-500 uppercase">Voice Model</label>
-                                     <select
-                                         value={settings.voiceModel || ''}
-                                         onChange={(e) => setSettings(s => ({ ...s, voiceModel: e.target.value }))}
-                                         className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500"
-                                     >
-                                         <option value="">Select model...</option>
-                                         {voiceTransferModels.map(modelName => (
-                                             <option key={modelName} value={modelName}>{modelName}</option>
-                                         ))}
-                                     </select>
-                                     <div>
-                                         <label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Pitch Shift ({llvcPitchShift})</label>
-                                         <input
-                                            type="range"
-                                            min={-12}
-                                            max={12}
-                                            step={1}
-                                            value={llvcPitchShift}
-                                            onChange={(e) => setLlvcPitchShift(parseInt(e.target.value, 10))}
-                                            className="w-full accent-purple-600"
-                                         />
-                                     </div>
-                                 </div>
-
-                                 <div className="border-2 border-dashed border-gray-200 rounded-xl p-4 text-center">
-                                     <input
-                                         id="voice-transfer-source-file-input"
-                                         type="file"
-                                         accept="audio/*,video/*"
-                                         onChange={(e) => setLlvcSourceFile(e.target.files?.[0] || null)}
-                                         className="hidden"
-                                     />
-                                     {!llvcSourceFile && (
-                                         <label htmlFor="voice-transfer-source-file-input" className="block cursor-pointer text-gray-400 hover:text-gray-500 transition-colors">
-                                             <UploadCloud size={24} className="mx-auto mb-2"/>
-                                             <p className="text-xs font-bold">Upload source audio or video</p>
-                                             <p className="text-[10px]">WAV/MP3/M4A/MP4/MOV/WebM</p>
-                                         </label>
-                                     )}
-                                     {llvcSourceFile && (
-                                         <div className="space-y-3">
-                                             <div className="flex items-center justify-center gap-2 text-purple-700 font-bold text-sm break-all">
-                                                 <FileAudio size={20} /> {llvcSourceFile.name}
-                                             </div>
-                                             <div className="flex flex-wrap items-center justify-center gap-2">
-                                                 <button
-                                                     type="button"
-                                                     onClick={handleToggleLlvcSourcePlayback}
-                                                     className="inline-flex items-center gap-1 rounded border border-purple-200 bg-purple-50 px-2.5 py-1.5 text-xs font-semibold text-purple-700 hover:bg-purple-100"
-                                                 >
-                                                     {isLlvcSourcePlaying ? <Pause size={14} /> : <Play size={14} />}
-                                                     {isLlvcSourcePlaying ? 'Pause' : 'Play'}
-                                                 </button>
-                                                 <label
-                                                     htmlFor="voice-transfer-source-file-input"
-                                                     className="inline-flex cursor-pointer items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-                                                 >
-                                                     <UploadCloud size={14} />
-                                                     Replace
-                                                 </label>
-                                                 <button
-                                                     type="button"
-                                                     onClick={handleClearLlvcSourceFile}
-                                                     className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
-                                                 >
-                                                     <X size={14} />
-                                                     Clear
-                                                 </button>
-                                             </div>
-                                             {llvcSourcePreviewUrl && !isLlvcSourceVideo && (
-                                                 <audio
-                                                     ref={(node) => { llvcSourceMediaRef.current = node; }}
-                                                     src={llvcSourcePreviewUrl}
-                                                     controls
-                                                     onPlay={() => setIsLlvcSourcePlaying(true)}
-                                                     onPause={() => setIsLlvcSourcePlaying(false)}
-                                                     onEnded={() => setIsLlvcSourcePlaying(false)}
-                                                     className="w-full"
-                                                 />
-                                             )}
-                                             {llvcSourcePreviewUrl && isLlvcSourceVideo && (
-                                                 <video
-                                                     ref={(node) => { llvcSourceMediaRef.current = node; }}
-                                                     src={llvcSourcePreviewUrl}
-                                                     controls
-                                                     onPlay={() => setIsLlvcSourcePlaying(true)}
-                                                     onPause={() => setIsLlvcSourcePlaying(false)}
-                                                     onEnded={() => setIsLlvcSourcePlaying(false)}
-                                                     className="mx-auto max-h-44 w-full rounded-lg bg-black"
-                                                 />
-                                             )}
-                                         </div>
-                                     )}
-                                 </div>
-
-                                 <div className="space-y-2 rounded-xl border border-gray-200 bg-gray-50 p-3">
-                                     <div className="text-xs font-bold text-gray-500 uppercase">Advanced Voice Transfer Options</div>
-                                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">Preset</span>
-                                             <select
-                                                 value={llvcPreset}
-                                                 onChange={(e) => setLlvcPreset(e.target.value as 'tts_realtime')}
-                                                 className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-xs"
-                                             >
-                                                 <option value="tts_realtime">tts_realtime</option>
-                                             </select>
-                                         </label>
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">F0 Method</span>
-                                             <select
-                                                 value={llvcF0Method}
-                                                 onChange={(e) => setLlvcF0Method(e.target.value as 'rmvpe' | 'harvest' | 'crepe' | 'pm')}
-                                                 className="w-full rounded border border-gray-200 bg-white px-2 py-1.5 text-xs"
-                                             >
-                                                 <option value="rmvpe">rmvpe</option>
-                                                 <option value="harvest">harvest</option>
-                                                 <option value="crepe">crepe</option>
-                                                 <option value="pm">pm</option>
-                                             </select>
-                                         </label>
-                                     </div>
-                                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">Index Rate ({llvcIndexRate.toFixed(2)})</span>
-                                             <input
-                                                 type="range"
-                                                 min={0}
-                                                 max={1}
-                                                 step={0.01}
-                                                 value={llvcIndexRate}
-                                                 onChange={(e) => setLlvcIndexRate(Number(e.target.value))}
-                                                 className="w-full accent-indigo-600"
-                                             />
-                                         </label>
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">Protect ({llvcProtect.toFixed(2)})</span>
-                                             <input
-                                                 type="range"
-                                                 min={0}
-                                                 max={0.5}
-                                                 step={0.01}
-                                                 value={llvcProtect}
-                                                 onChange={(e) => setLlvcProtect(Number(e.target.value))}
-                                                 className="w-full accent-indigo-600"
-                                             />
-                                         </label>
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">RMS Mix ({llvcRmsMixRate.toFixed(2)})</span>
-                                             <input
-                                                 type="range"
-                                                 min={0}
-                                                 max={1}
-                                                 step={0.01}
-                                                 value={llvcRmsMixRate}
-                                                 onChange={(e) => setLlvcRmsMixRate(Number(e.target.value))}
-                                                 className="w-full accent-indigo-600"
-                                             />
-                                         </label>
-                                         <label className="space-y-1 text-left">
-                                             <span className="text-[10px] font-semibold uppercase text-gray-500">Filter Radius ({llvcFilterRadius})</span>
-                                             <input
-                                                 type="range"
-                                                 min={0}
-                                                 max={7}
-                                                 step={1}
-                                                 value={llvcFilterRadius}
-                                                 onChange={(e) => setLlvcFilterRadius(Number.parseInt(e.target.value, 10))}
-                                                 className="w-full accent-indigo-600"
-                                             />
-                                         </label>
-                                     </div>
-                                 </div>
-
-                                 <Button fullWidth onClick={handleGenerateLlvcCover} disabled={isGeneratingLlvcCover || !llvcSourceFile || !settings.voiceModel}>
-                                     {isGeneratingLlvcCover ? <><Loader2 className="animate-spin mr-2" /> Converting...</> : 'Generate Voice Transfer'}
-                                 </Button>
-
-                                 {llvcCoverUrl && (
-                                     <div className="p-4 rounded-xl border border-purple-200 bg-purple-50 space-y-3">
-                                         <audio controls src={llvcCoverUrl} className="w-full" />
-                                         <a
-                                            href={llvcCoverUrl}
-                                            download={`voice_transfer_${settings.voiceModel || 'output'}.wav`}
-                                            className="inline-flex items-center gap-2 text-xs font-bold text-purple-700 hover:text-purple-900"
-                                         >
-                                            <Download size={14} /> Download cover WAV
-                                         </a>
-                                     </div>
-                                 )}
-                             </div>
-                         )}
-                     </div>
-                )}
-
-                {activeTab === Tab.DUBBING && (
-                    <SimplifiedDubbingTab
-                      isDarkUi={isDarkUi}
-                      mediaBackendUrl={mediaBackendUrl}
-                      voiceOptions={runtimeVoiceCatalogs.GEM.length > 0 ? runtimeVoiceCatalogs.GEM : getStaticVoicesForEngine('GEM')}
-                      initialTargetLanguage={targetLang}
-                      onToast={showToast}
-                    />
-                )}
-
-                {LEGACY_DUBBING_UI_ENABLED && activeTab === Tab.DUBBING && (
-                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 xl:gap-6 animate-in fade-in">
-                        {/* ... Dubbing UI ... */}
-                        <div className="space-y-4">
-                             {/* ... Video Player ... */}
-                             <div className={`rounded-3xl overflow-hidden flex flex-col h-[clamp(14rem,32vh,26rem)] sm:h-[420px] xl:h-[500px] relative group ${
-                               isDarkUi
-                                 ? 'bg-slate-950 border border-slate-700/80 shadow-sm'
-                                 : 'bg-white border border-slate-200/90 shadow-[0_12px_34px_rgba(15,23,42,0.08)]'
-                             }`}>
-                                {videoUrl ? (
-                                    <div className={`relative w-full h-full flex flex-col justify-center ${
-                                      isDarkUi
-                                        ? 'bg-gradient-to-br from-slate-950 via-indigo-950/35 to-slate-900'
-                                        : 'bg-gradient-to-br from-slate-100 via-indigo-100/30 to-slate-50'
-                                    }`}>
-                                        <video ref={videoRef} src={videoUrl} className="max-h-full max-w-full mx-auto object-contain" controls={false} />
-                                        <div className="absolute bottom-0 left-0 right-0 z-20 flex flex-col gap-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent p-4 opacity-100 transition-opacity xl:opacity-0 xl:group-hover:opacity-100">
-                                            <div className="flex justify-center items-center gap-6">
-                                                <button onClick={toggleDubPlayback} className={`p-4 rounded-full text-white transition-all transform hover:scale-110 bg-indigo-600 shadow-lg shadow-indigo-500/50`}>
-                                                    {isPlayingDub ? <Pause size={28} fill="currentColor"/> : <Play size={28} fill="currentColor" className="ml-1"/>}
-                                                </button>
-                                            </div>
-                                            {dubAudioUrl && (
-                                                <div className="bg-gray-900/80 rounded-xl p-3 flex items-center gap-4 backdrop-blur-md border border-white/10">
-                                                     <div className="flex-1">
-                                                         <div className="text-[10px] text-gray-300 font-bold mb-1">Dub Track</div>
-                                                         <input
-                                                             type="range"
-                                                             min={0}
-                                                             max={1}
-                                                             step={0.01}
-                                                             value={dubVolume}
-                                                             onChange={(e) => setDubVolume(parseFloat(e.target.value))}
-                                                             className="w-full accent-indigo-500"
-                                                         />
-                                                     </div>
-                                                     <div className="flex-1">
-                                                         <div className="text-[10px] text-gray-300 font-bold mb-1">Original Audio</div>
-                                                         <input
-                                                             type="range"
-                                                             min={0}
-                                                             max={1}
-                                                             step={0.01}
-                                                             value={videoVolume}
-                                                             onChange={(e) => setVideoVolume(parseFloat(e.target.value))}
-                                                             className="w-full accent-cyan-500"
-                                                         />
-                                                     </div>
-                                                </div>
-                                            )}
-                                        </div>
-                                        {dubAudioUrl && <audio ref={dubAudioRef} src={dubAudioUrl} className="hidden" />}
-                                    </div>
-                                ) : (
-                                    <div className={`w-full h-full flex flex-col items-center justify-center p-8 ${
-                                      isDarkUi
-                                        ? 'text-slate-300 bg-slate-900'
-                                        : 'text-slate-500 bg-gradient-to-br from-slate-50 to-indigo-50/60'
-                                    }`}>
-                                        <div className={`w-20 h-20 rounded-full flex items-center justify-center mb-4 ${
-                                          isDarkUi ? 'bg-slate-800' : 'bg-slate-200/70'
-                                        }`}><UploadCloud size={32} className={isDarkUi ? 'text-indigo-400' : 'text-indigo-500'}/></div>
-                                        <p className={`font-bold ${isDarkUi ? 'text-slate-200' : 'text-slate-700'}`}>Upload Video Source</p>
-                                        <div className="relative group/btn mt-6"><input type="file" accept="video/*" multiple onChange={handleVideoUpload} className="absolute inset-0 opacity-0 cursor-pointer w-full h-full z-10" /><Button variant="secondary">Select Files</Button></div>
-                                    </div>
-                                )}
-                            </div>
-                            {dubbingJobResultUrl && dubbingUiState.phase === 'done' && (
-                                <div className={`rounded-2xl p-4 flex flex-wrap items-center gap-3 ${
-                                  isDarkUi
-                                    ? 'bg-slate-900/75 border border-slate-700 text-slate-200'
-                                    : 'bg-white border border-gray-200 text-slate-700'
-                                }`}>
-                                    <a
-                                        href={dubbingJobResultUrl}
-                                        download={renderedDubVideoUrl ? 'dubbed_video_final.mp4' : 'dubbed_audio_final.wav'}
-                                        className={`text-xs font-bold inline-flex items-center gap-1.5 ${
-                                          isDarkUi ? 'text-indigo-300 hover:text-indigo-200' : 'text-indigo-600 hover:text-indigo-800'
-                                        }`}
-                                    >
-                                        <Download size={12} /> Download Output
-                                    </a>
-                                    {dubbingReportUrl && (
-                                        <a
-                                            href={dubbingReportUrl}
-                                            download="dubbing_report.json"
-                                            className={`text-xs font-bold inline-flex items-center gap-1.5 ${
-                                              isDarkUi ? 'text-emerald-300 hover:text-emerald-200' : 'text-emerald-600 hover:text-emerald-800'
-                                            }`}
-                                        >
-                                            <Download size={12} /> Download Report
-                                        </a>
-                                    )}
-                                </div>
-                            )}
-                            {/* ... Detected Cast Dubbing ... */}
-                        </div>
-
-                        {/* Right Column: Scripting & Generation */}
-                        <div className="space-y-4 h-full flex flex-col">
-                                 <SectionCard className={`vf-dub-status rounded-2xl border p-4 ${dubbingStatusAppearance.tone}`}>
-                                     <div className="flex items-start justify-between gap-2">
-                                         <div className="min-w-0 flex items-start gap-2.5">
-                                             <span className={`mt-0.5 inline-flex h-7 w-7 items-center justify-center rounded-full border ${
-                                               isDarkUi ? 'border-indigo-400/40 bg-indigo-500/15' : 'border-indigo-200 bg-indigo-100/70'
-                                             }`}>
-                                               {dubbingUiState.phase === 'running'
-                                                 ? <Loader2 size={13} className="animate-spin" />
-                                                 : <Activity size={13} />}
-                                             </span>
-                                             <div className="min-w-0">
-                                                 <p className="text-[11px] font-black uppercase tracking-widest opacity-80">Dubbing</p>
-                                                 <p className="text-sm font-semibold leading-tight">{dubbingStatusAppearance.title}</p>
-                                                 <p className={`mt-1 text-[11px] leading-tight ${isDarkUi ? 'text-slate-300' : 'text-gray-600'}`}>{dubbingStatusAppearance.subtitle}</p>
-                                             </div>
-                                         </div>
-                                         <span className="shrink-0 rounded-full border border-current/20 px-2 py-0.5 text-[10px] font-bold uppercase">
-                                           {dubbingStatusAppearance.badge}
-                                         </span>
-                                     </div>
-                                     <div className={`mt-3 h-1.5 w-full rounded-full ${isDarkUi ? 'bg-white/10' : 'bg-black/10'}`}>
-                                       <div
-                                         className={`vf-dub-status__fill h-full rounded-full transition-all duration-300 ${dubbingStatusAppearance.bar} ${dubbingUiState.phase === 'running' ? 'vf-dub-status__fill--running' : ''}`}
-                                         style={{ width: `${dubbingStatusAppearance.progressPct}%` }}
-                                       />
-                                     </div>
-                                     {dubbingUiState.phase === 'error' && dubbingUiState.error && (
-                                       <p className={`mt-2 rounded-lg border px-2 py-1 text-[10px] font-semibold ${
-                                         isDarkUi ? 'border-rose-400/40 bg-rose-500/15 text-rose-100' : 'border-red-200/70 bg-red-100/70 text-red-800'
-                                       }`}>
-                                         {dubbingUiState.error}
-                                       </p>
-                                      )}
-                                  </SectionCard>
-                                 <SectionCard className={`rounded-2xl border ${isDarkUi ? 'border-slate-700 bg-slate-900/70 text-slate-200' : 'border-slate-200 bg-white text-slate-700'}`}>
-                                     <button
-                                       type="button"
-                                       onClick={() => setIsVideoPipelineGuideOpen((prev) => !prev)}
-                                       className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left"
-                                     >
-                                       <div>
-                                         <p className="text-xs font-black uppercase tracking-wide opacity-80">Guide</p>
-                                         <p className="text-sm font-semibold">Video Pipeline (2026)</p>
-                                       </div>
-                                       {isVideoPipelineGuideOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                                     </button>
-                                     {isVideoPipelineGuideOpen && (
-                                       <div className={`border-t px-4 py-3 space-y-3 text-xs leading-relaxed ${isDarkUi ? 'border-slate-700 text-slate-300' : 'border-slate-200 text-slate-600'}`}>
-                                         <p>
-                                           The 2026 dubbing stack uses a hybrid architecture: Gemini orchestrates content, timing, and emotion while W-Okada voice transfer applies voice identity with CPU-first conversion.
-                                         </p>
-                                         <div className="space-y-2">
-                                           {VIDEO_PIPELINE_2026_PHASES.map((phase) => (
-                                             <div key={phase.title} className={`rounded-xl border p-2.5 ${isDarkUi ? 'border-slate-700 bg-slate-950/40' : 'border-slate-200 bg-slate-50'}`}>
-                                               <p className={`font-semibold ${isDarkUi ? 'text-slate-100' : 'text-slate-800'}`}>{phase.title}</p>
-                                               <p className="mt-1">{phase.body}</p>
-                                             </div>
-                                           ))}
-                                         </div>
-                                         <div className="overflow-x-auto rounded-xl border border-current/20">
-                                           <table className="min-w-full text-left text-[11px]">
-                                             <thead className={isDarkUi ? 'bg-slate-800/80 text-slate-200' : 'bg-slate-100 text-slate-700'}>
-                                               <tr>
-                                                 <th className="px-2.5 py-2 font-semibold">Step</th>
-                                                 <th className="px-2.5 py-2 font-semibold">Tool/Model</th>
-                                                 <th className="px-2.5 py-2 font-semibold">Modality</th>
-                                                 <th className="px-2.5 py-2 font-semibold">Accuracy Benefit</th>
-                                               </tr>
-                                             </thead>
-                                             <tbody>
-                                               {VIDEO_PIPELINE_2026_SUMMARY_ROWS.map((row) => (
-                                                 <tr key={row.step} className={isDarkUi ? 'border-t border-slate-800' : 'border-t border-slate-200'}>
-                                                   <td className="px-2.5 py-2">{row.step}</td>
-                                                   <td className="px-2.5 py-2">{row.tool}</td>
-                                                   <td className="px-2.5 py-2">{row.modality}</td>
-                                                   <td className="px-2.5 py-2">{row.benefit}</td>
-                                                 </tr>
-                                               ))}
-                                             </tbody>
-                                           </table>
-                                         </div>
-                                         <div className={`rounded-lg border px-3 py-2 ${isDarkUi ? 'border-cyan-400/35 bg-cyan-500/10 text-cyan-100' : 'border-cyan-200 bg-cyan-50 text-cyan-800'}`}>
-                                           Pro-tip: use thinking level low for straightforward single-speaker segments, and switch to high for complex multi-speaker overlap scenes.
-                                         </div>
-                                       </div>
-                                     )}
-                                 </SectionCard>
-                                 <SectionCard className={`rounded-3xl flex-1 flex flex-col overflow-hidden min-h-[420px] ${isDarkUi ? 'bg-slate-950/70 border-slate-700' : ''}`}>
-                                 <div className={`px-4 py-3 border-b space-y-2.5 ${isDarkUi ? 'border-slate-700 bg-slate-900/70' : 'border-gray-100 bg-gray-50/70'}`}>
-                                      <div className="flex flex-wrap items-center gap-2">
-                                          <div className="relative">
-                                              <input
-                                                type="file"
-                                                accept="video/*"
-                                                multiple
-                                                onChange={handleVideoUpload}
-                                                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                                                title="Add one or more videos to queue"
-                                              />
-                                              <button
-                                                type="button"
-                                                className={`h-8 px-3 text-[11px] font-bold rounded-lg border inline-flex items-center gap-1.5 transition-colors ${
-                                                  isDarkUi
-                                                    ? 'text-slate-200 hover:text-cyan-200 hover:bg-cyan-500/10 border-slate-600 bg-slate-800'
-                                                    : 'text-gray-700 hover:text-indigo-700 hover:bg-indigo-50 border-gray-200 bg-white'
-                                                }`}
-                                              >
-                                                <Plus size={14} />
-                                                <span>Add Videos</span>
-                                              </button>
-                                          </div>
-                                          <div className={`flex items-center gap-1 rounded-lg border px-2 py-0.5 ${
-                                            isDarkUi ? 'border-slate-600 bg-slate-800' : 'border-gray-200 bg-white'
-                                          }`}>
-                                              <Film size={12} className={isDarkUi ? 'text-slate-400' : 'text-gray-500'} />
-                                              <select
-                                                  value={selectedDubbingClipId}
-                                                  onChange={(e) => setSelectedDubbingClipId(e.target.value)}
-                                                  className={`h-7 bg-transparent text-[11px] font-semibold outline-none min-w-0 w-full sm:min-w-[11rem] sm:w-auto vf-theme-select ${
-                                                    isDarkUi ? 'text-slate-200' : 'text-gray-700'
-                                                  }`}
-                                                  title="Active clip"
-                                              >
-                                                  <option value="">Select active clip</option>
-                                                  {dubbingClips.map((clip, index) => (
-                                                      <option key={clip.id} value={clip.id}>
-                                                          {index + 1}. {clip.file.name} ({formatClipDuration(clip.trimOutMs - clip.trimInMs)})
-                                                      </option>
-                                                  ))}
-                                              </select>
-                                          </div>
-                                          <div className={`flex items-center gap-1 rounded-lg border px-2 py-0.5 ${
-                                            isDarkUi ? 'border-slate-600 bg-slate-800' : 'border-gray-200 bg-white'
-                                          }`}>
-                                              <Type size={12} className={isDarkUi ? 'text-slate-400' : 'text-gray-500'} />
-                                              <select
-                                                  value={settings.dubbingSourceLanguage || 'auto'}
-                                                  onChange={(e) => setSettings((s) => ({ ...s, dubbingSourceLanguage: e.target.value }))}
-                                                  className={`h-7 bg-transparent text-[11px] font-semibold outline-none min-w-0 w-full sm:min-w-[8.25rem] sm:w-auto vf-theme-select ${
-                                                    isDarkUi ? 'text-slate-200' : 'text-gray-700'
-                                                  }`}
-                                                  title="Source language hint for transcription"
-                                              >
-                                                  {DUBBING_SOURCE_LANGUAGE_OPTIONS.map((langOption) => (
-                                                      <option key={langOption.code} value={langOption.code}>{langOption.label}</option>
-                                                  ))}
-                                              </select>
-                                          </div>
-                                          <button
-                                            onClick={handleGenerateDub}
-                                            disabled={isGenerating || dubbingClips.length === 0}
-                                            className={`h-8 text-[11px] font-bold px-3 rounded-lg flex items-center gap-1.5 disabled:opacity-50 transition-colors ${
-                                              isDarkUi
-                                                ? 'bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 border border-indigo-400/40'
-                                                : 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200 shadow-sm shadow-indigo-200/50'
-                                            }`}
-                                            title="One-click AI dubbing for queue"
-                                          >
-                                            {isGenerating ? <Loader2 size={13} className="animate-spin" /> : <Wand2 size={13} />}
-                                            <span>AI Dub</span>
-                                          </button>
-                                          <button
-                                            onClick={() => handleTranslateVideo('transcribe')}
-                                            disabled={!selectedDubbingClip || isProcessingVideo}
-                                            className={`h-8 px-3 text-[11px] font-bold rounded-lg border inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 ${
-                                              isDarkUi
-                                                ? 'text-slate-200 hover:text-cyan-200 hover:bg-cyan-500/10 border-slate-600 bg-slate-800'
-                                                : 'text-gray-700 hover:text-indigo-700 hover:bg-indigo-50 border-gray-200 bg-white'
-                                            }`}
-                                            title="Transcribe active clip"
-                                          >
-                                              {isProcessingVideo ? <Loader2 size={14} className="animate-spin"/> : <FileText size={14}/>}
-                                              <span>Transcribe</span>
-                                          </button>
-                                          <button
-                                            onClick={() => { void handleRemoveSelectedClip(); }}
-                                            disabled={!selectedDubbingClip}
-                                            className={`h-8 px-2.5 text-[11px] font-bold rounded-lg border inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 ${
-                                              isDarkUi
-                                                ? 'text-rose-200 hover:text-rose-100 hover:bg-rose-500/10 border-rose-400/35 bg-rose-500/5'
-                                                : 'text-rose-700 hover:text-rose-800 hover:bg-rose-50 border-rose-200 bg-white'
-                                            }`}
-                                            title="Remove active clip from queue"
-                                          >
-                                            <Trash2 size={14} />
-                                            <span>Remove</span>
-                                          </button>
-                                      </div>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => setIsDubbingAdvancedOpen((prev) => !prev)}
-                                        className={`w-full flex items-center justify-between rounded-xl border px-3 py-2 text-[11px] font-bold ${
-                                          isDarkUi ? 'border-slate-700 bg-slate-950/60 text-slate-200' : 'border-slate-200 bg-white text-slate-700'
-                                        }`}
-                                      >
-                                        <span>Advanced</span>
-                                        {isDubbingAdvancedOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                                      </button>
-
-                                      {isDubbingAdvancedOpen && (
-                                        <div className={`space-y-2 rounded-xl border p-2.5 ${
-                                          isDarkUi ? 'border-slate-700 bg-slate-950/40' : 'border-slate-200 bg-slate-50'
-                                        }`}>
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className={`text-[10px] font-black uppercase tracking-wide ${isDarkUi ? 'text-slate-400' : 'text-gray-500'}`}>Script</span>
-                                            <button onClick={() => handleDubbingEditorTool('clean')} className="h-7 px-2 text-[10px] font-semibold rounded border">Clean</button>
-                                            <button onClick={() => handleDubbingEditorTool('speakerize')} className="h-7 px-2 text-[10px] font-semibold rounded border">Speakerize</button>
-                                            <button onClick={() => handleDubbingEditorTool('dedupe')} className="h-7 px-2 text-[10px] font-semibold rounded border">Dedupe</button>
-                                            <button onClick={() => handleDubbingEditorTool('compact')} className="h-7 px-2 text-[10px] font-semibold rounded border">Compact</button>
-                                          </div>
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className={`text-[10px] font-black uppercase tracking-wide ${isDarkUi ? 'text-slate-400' : 'text-gray-500'}`}>Timeline</span>
-                                            <button onClick={() => handleDubbingTimelineTool('cut')} className="h-7 px-2 text-[10px] font-semibold rounded border">Cut</button>
-                                            <button onClick={() => handleDubbingTimelineTool('copy')} className="h-7 px-2 text-[10px] font-semibold rounded border">Copy</button>
-                                            <button onClick={() => handleDubbingTimelineTool('paste')} className="h-7 px-2 text-[10px] font-semibold rounded border">Paste</button>
-                                            <button onClick={() => handleDubbingTimelineTool('split')} className="h-7 px-2 text-[10px] font-semibold rounded border">Split</button>
-                                            <button onClick={() => handleDubbingTimelineTool('trim_in')} className="h-7 px-2 text-[10px] font-semibold rounded border">Trim In</button>
-                                            <button onClick={() => handleDubbingTimelineTool('trim_out')} className="h-7 px-2 text-[10px] font-semibold rounded border">Trim Out</button>
-                                            <button onClick={() => handleDubbingTimelineTool('layer')} className="h-7 px-2 text-[10px] font-semibold rounded border">Move Layer</button>
-                                            <button onClick={() => handleDubbingTimelineTool('remove')} className="h-7 px-2 text-[10px] font-semibold rounded border">Remove</button>
-                                            <button onClick={handleTimelineUndo} className="h-7 px-2 text-[10px] font-semibold rounded border">Undo</button>
-                                            <button onClick={handleTimelineRedo} className="h-7 px-2 text-[10px] font-semibold rounded border">Redo</button>
-                                          </div>
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className={`text-[10px] font-black uppercase tracking-wide ${isDarkUi ? 'text-slate-400' : 'text-gray-500'}`}>Queue</span>
-                                            <button onClick={() => handleRetryClip(selectedDubbingClipId)} className="h-7 px-2 text-[10px] font-semibold rounded border" disabled={!selectedDubbingClipId}>Retry</button>
-                                            <button onClick={() => { void handleRemoveSelectedClip(); }} className="h-7 px-2 text-[10px] font-semibold rounded border" disabled={!selectedDubbingClipId}>Remove Selected</button>
-                                            <button onClick={handleRemoveCompletedQueue} className="h-7 px-2 text-[10px] font-semibold rounded border">Remove Completed</button>
-                                            <button onClick={() => { void handleClearDubbingQueue(); }} className="h-7 px-2 text-[10px] font-semibold rounded border">Remove All</button>
-                                            <div className={`flex items-center gap-1 rounded border px-1.5 ${isDarkUi ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-white'}`}>
-                                              <span className="text-[10px] font-semibold">CPU</span>
-                                              <select
-                                                value={dubbingCpuProfile}
-                                                onChange={(e) => setDubbingCpuProfile(e.target.value as CpuDubbingProfile)}
-                                                className="h-6 bg-transparent text-[10px] font-semibold outline-none"
-                                              >
-                                                {Object.entries(DUBBING_CPU_PROFILE_LABELS).map(([value, label]) => (
-                                                  <option key={value} value={value}>{label}</option>
-                                                ))}
-                                              </select>
-                                            </div>
-                                          </div>
-                                          {selectedDubbingClip && (
-                                            <div className="space-y-1">
-                                              <div className="text-[10px] font-semibold opacity-80">Playhead / Trim</div>
-                                              <input
-                                                type="range"
-                                                min={selectedDubbingClip.trimInMs}
-                                                max={selectedDubbingClip.trimOutMs}
-                                                value={Math.max(selectedDubbingClip.trimInMs, Math.min(dubbingPlayheadMs, selectedDubbingClip.trimOutMs))}
-                                                onChange={(e) => setDubbingPlayheadMs(Number(e.target.value))}
-                                                className="w-full accent-indigo-500"
-                                              />
-                                            </div>
-                                          )}
-                                          <div className="space-y-1">
-                                            <div className="text-[10px] font-semibold opacity-80">Mini Timeline</div>
-                                            {DUBBING_TIMELINE_LAYERS.map((layer) => (
-                                              <div key={layer} className="flex flex-wrap items-center gap-1">
-                                                <span className="text-[10px] font-bold">{layer}</span>
-                                                {dubbingClips.filter((clip) => clip.layer === layer).map((clip, index) => (
-                                                  <div key={clip.id} className="inline-flex items-center gap-1">
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => setSelectedDubbingClipId(clip.id)}
-                                                      className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${
-                                                        clip.id === selectedDubbingClipId
-                                                          ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100'
-                                                          : isDarkUi
-                                                            ? 'border-slate-700 bg-slate-900 text-slate-200'
-                                                            : 'border-slate-200 bg-white text-slate-700'
-                                                      }`}
-                                                    >
-                                                      {index + 1}. {clip.file.name}
-                                                    </button>
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => { void handleRemoveClipFromQueue(clip.id); }}
-                                                      className={`h-5 w-5 rounded border text-[10px] font-bold ${
-                                                        isDarkUi
-                                                          ? 'border-rose-400/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
-                                                          : 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                                                      }`}
-                                                      title="Remove clip"
-                                                    >
-                                                      x
-                                                    </button>
-                                                  </div>
-                                                ))}
-                                              </div>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      )}
-                                 </div>
-                                 
-                                 <DubbingTranslateBar
-                                     targetLang={targetLang}
-                                     isBusy={isAiWriting || isProcessingVideo}
-                                     hasDubScript={Boolean(dubScript.trim())}
-                                     hasVideoFile={Boolean(videoFile)}
-                                     isDarkUi={isDarkUi}
-                                     languages={LANGUAGES}
-                                     onTargetLang={setTargetLang}
-                                     onTranslateText={() => { void handleTranslate(); }}
-                                     onTranslateAudio={() => { void handleTranslateVideo('translate'); }}
-                                  />
-
-                                  <textarea 
-                                    value={dubScript} 
-                                    onChange={(e) => setDubScript(e.target.value)} 
-                                    placeholder="Enter script or transcribe video..." 
-                                    className={`flex-1 p-5 sm:p-6 resize-none outline-none text-sm sm:text-base leading-relaxed font-mono bg-transparent custom-scrollbar ${
-                                      isDarkUi ? 'text-slate-200 placeholder:text-slate-400' : 'text-gray-700'
-                                    }`} 
-                                 />
-                                  
-                                  <div className={`px-4 py-3 border-t text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2 ${
-                                    isDarkUi ? 'bg-slate-900/75 border-slate-700 text-slate-300' : 'bg-gray-50 border-gray-100 text-gray-600'
-                                  }`}>
-                                      <span>
-                                        Queue: {dubbingClips.length} clip{dubbingClips.length === 1 ? '' : 's'}
-                                      </span>
-                                      <span>
-                                        Completed: {dubbingClips.filter((clip) => clip.status === 'completed').length}
-                                      </span>
-                                  </div>
-                              </SectionCard>
-                        </div>
-                    </div>
-                )}
-
                 {usesPhoneStudioDock && (
-                    <div className="sticky bottom-0 z-[47] mx-auto w-full max-w-[1140px] px-1 pt-4">
-                        <div className="mx-auto w-full max-w-xl pb-[calc(env(safe-area-inset-bottom)+0.75rem)]">
-                            <div className="vf-studio-generate-dock rounded-2xl border border-indigo-400/35 p-2 backdrop-blur-xl">
-                                <MorphingGenerateButton
-                                  onClick={handleGenerate}
-                                  onCancel={handleCancelGeneration}
-                                  disabled={!text.trim()}
-                                  isGenerating={isGenerating}
-                                  progress={progress}
-                                  stage=""
-                                />
+                    <div className="fixed inset-x-0 bottom-0 z-[47] px-1 pb-[calc(env(safe-area-inset-bottom)+0.2rem)] pointer-events-none">
+                        <div className="mx-auto w-full max-w-[1140px]">
+                            <div className="mx-auto w-full max-w-xl pointer-events-auto">
+                                <div className="vf-studio-generate-dock rounded-2xl border border-indigo-400/35 p-2 backdrop-blur-xl">
+                                    <MorphingGenerateButton
+                                      onClick={handleGenerate}
+                                      onCancel={handleCancelGeneration}
+                                      disabled={!text.trim()}
+                                      isGenerating={isGenerating}
+                                      progress={progress}
+                                      stage=""
+                                    />
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -8057,15 +7738,30 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
 
       </main>
 
+      {isChatOpen && (
+        <button
+          type="button"
+          className="fixed inset-0 z-40 bg-transparent"
+          aria-label="Close assistant by clicking outside"
+          onClick={() => setIsChatOpen(false)}
+        />
+      )}
+
       {/* Floating AI Assistant */}
       <div
-        className={`fixed right-4 xl:right-6 z-50 flex flex-col items-end gap-4 ${studioAssistantBottomClass}`}
+        className={`fixed z-50 flex flex-col gap-3 ${studioAssistantPositionClass} ${studioAssistantBottomClass}`}
       >
           {isChatOpen && (
-              <div className="w-[min(20rem,calc(100vw-1.5rem))] h-[min(28rem,calc(100vh-8rem))] bg-white rounded-2xl shadow-2xl border border-white/50 backdrop-blur-xl flex flex-col overflow-hidden animate-in slide-in-from-bottom-10 fade-in duration-300 relative z-50 ring-1 ring-gray-100">
-                  {/* ... Chat UI ... */}
+              <div className={`${assistantPanelSizeClass} rounded-2xl border backdrop-blur-xl flex flex-col overflow-hidden animate-in slide-in-from-bottom-10 fade-in duration-300 relative z-50 ring-1 ${
+                  isDarkUi
+                      ? 'bg-slate-950/95 border-slate-700/80 ring-slate-700/45 shadow-2xl shadow-black/60'
+                      : 'bg-white/95 border-white/70 ring-gray-200/80 shadow-2xl shadow-indigo-200/65'
+              }`}>
                   <div className="bg-gradient-to-r from-indigo-600 to-purple-600 p-3 flex items-center justify-between text-white relative overflow-hidden">
-                      <div className="flex items-center gap-2 font-bold text-sm relative z-10"><Sparkles size={16} className="text-yellow-300"/> Creative Assistant</div>
+                      <div className="flex items-center gap-2 font-bold text-sm relative z-10">
+                        <Sparkles size={16} className="text-yellow-300"/>
+                        Creative Assistant
+                      </div>
                       <button
                         onClick={() => setIsChatOpen(false)}
                         className="hover:bg-white/20 p-1 rounded-full relative z-10"
@@ -8074,29 +7770,150 @@ export const MainApp: React.FC<MainAppProps> = ({ setScreen }) => {
                         <X size={14}/>
                       </button>
                   </div>
-                  <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/80 custom-scrollbar">
+
+                  <div className={`px-3 py-2 border-b ${isDarkUi ? 'border-slate-700/70 bg-slate-900/60' : 'border-gray-200 bg-slate-50/70'}`}>
+                      <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setAssistantAutoApply((prev) => !prev)}
+                            className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                                assistantAutoApply
+                                    ? isDarkUi
+                                        ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-200'
+                                        : 'border-cyan-300 bg-cyan-50 text-cyan-700'
+                                    : isDarkUi
+                                        ? 'border-slate-700 bg-slate-900 text-slate-300'
+                                        : 'border-gray-200 bg-white text-gray-600'
+                            }`}
+                          >
+                            {assistantAutoApply ? 'Auto Apply On' : 'Auto Apply Off'}
+                          </button>
+                          <div className={`inline-flex rounded-lg border p-0.5 ${
+                              isDarkUi ? 'border-slate-700 bg-slate-900' : 'border-gray-200 bg-white'
+                          }`}>
+                              <button
+                                type="button"
+                                onClick={() => setAssistantApplyMode('append')}
+                                className={`rounded-md px-2 py-1 text-[10px] font-bold ${
+                                    assistantApplyMode === 'append'
+                                        ? 'bg-indigo-600 text-white'
+                                        : isDarkUi
+                                            ? 'text-slate-300'
+                                            : 'text-gray-600'
+                                }`}
+                              >
+                                Append
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setAssistantApplyMode('replace')}
+                                className={`rounded-md px-2 py-1 text-[10px] font-bold ${
+                                    assistantApplyMode === 'replace'
+                                        ? 'bg-indigo-600 text-white'
+                                        : isDarkUi
+                                            ? 'text-slate-300'
+                                            : 'text-gray-600'
+                                }`}
+                              >
+                                Replace
+                              </button>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleApplyLastAssistantDraft}
+                            className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                                isDarkUi
+                                    ? 'border-slate-700 bg-slate-900 text-slate-200 hover:border-indigo-500/45 hover:text-indigo-200'
+                                    : 'border-gray-200 bg-white text-gray-700 hover:border-indigo-200 hover:text-indigo-700'
+                            }`}
+                          >
+                            Paste Last
+                          </button>
+                      </div>
+                  </div>
+
+                  <div className={`px-3 py-2 border-b ${isDarkUi ? 'border-slate-700/70 bg-slate-900/55' : 'border-gray-200 bg-white/70'}`}>
+                      <div className="flex flex-wrap gap-1.5">
+                          {assistantQuickActions.map((action) => (
+                              <button
+                                key={action.id}
+                                type="button"
+                                onClick={() => handleAssistantQuickAction(action)}
+                                disabled={isChatLoading}
+                                className={`rounded-full border px-2.5 py-1 text-[10px] font-bold transition-colors disabled:opacity-55 ${
+                                    isDarkUi
+                                        ? 'border-slate-700 bg-slate-900/80 text-slate-200 hover:border-indigo-500/50 hover:text-indigo-200'
+                                        : 'border-gray-200 bg-white text-gray-700 hover:border-indigo-200 hover:text-indigo-700'
+                                }`}
+                              >
+                                {action.label}
+                              </button>
+                          ))}
+                      </div>
+                  </div>
+
+                  <div className={`flex-1 overflow-y-auto p-3 space-y-3 custom-scrollbar ${
+                      isDarkUi ? 'bg-slate-950/70' : 'bg-slate-50/80'
+                  }`}>
                       {chatHistory.map((msg, i) => (
                           <div key={i} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
-                              <div className={`max-w-[90%] p-3 rounded-2xl text-xs leading-relaxed shadow-sm ${msg.role === 'user' ? 'bg-indigo-600 text-white rounded-br-none' : 'bg-white border border-gray-200 text-gray-700 rounded-bl-none'}`}>{msg.text}</div>
+                              <div className={`max-w-[92%] p-2.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
+                                  msg.role === 'user'
+                                      ? 'bg-indigo-600 text-white rounded-br-none'
+                                      : isDarkUi
+                                          ? 'bg-slate-900 border border-slate-700 text-slate-100 rounded-bl-none'
+                                          : 'bg-white border border-gray-200 text-gray-700 rounded-bl-none'
+                              }`}>
+                                {msg.text}
+                              </div>
                           </div>
                       ))}
+                      {isChatLoading && (
+                          <div className="flex items-start">
+                              <div className={`inline-flex items-center gap-2 rounded-2xl border px-3 py-2 text-[11px] ${
+                                  isDarkUi
+                                      ? 'border-slate-700 bg-slate-900 text-slate-300'
+                                      : 'border-gray-200 bg-white text-gray-500'
+                              }`}>
+                                  <Loader2 size={12} className="animate-spin" />
+                                  Thinking...
+                              </div>
+                          </div>
+                      )}
                       <div ref={chatEndRef} />
                   </div>
-                  <form onSubmit={handleChatSubmit} className="p-3 bg-white border-t border-gray-100 flex gap-2">
-                      <input className="flex-1 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-xs outline-none" placeholder="Message..." value={chatInput} onChange={e => setChatInput(e.target.value)} />
-                      <button disabled={isChatLoading} type="submit" className="p-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50"><Send size={14}/></button>
+                  <form onSubmit={handleChatSubmit} className={`p-3 border-t flex gap-2 ${
+                      isDarkUi ? 'bg-slate-950 border-slate-700/80' : 'bg-white border-gray-100'
+                  }`}>
+                      <input
+                        className={`flex-1 rounded-lg px-3 py-2 text-xs outline-none border ${
+                            isDarkUi
+                                ? 'bg-slate-900 border-slate-700 text-slate-100 placeholder:text-slate-500'
+                                : 'bg-gray-50 border-gray-200 text-gray-800 placeholder:text-gray-400'
+                        }`}
+                        placeholder="Ask to write, rewrite, guide, or edit..."
+                        value={chatInput}
+                        onChange={e => setChatInput(e.target.value)}
+                      />
+                      <button
+                        disabled={isChatLoading}
+                        type="submit"
+                        className="p-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {isChatLoading ? <Loader2 size={14} className="animate-spin" /> : <Send size={14}/>}
+                      </button>
                   </form>
               </div>
           )}
           
           <button
             onClick={() => setIsChatOpen(!isChatOpen)}
-            className="group relative w-16 h-16 rounded-full flex items-center justify-center transition-all hover:scale-105 active:scale-95 shadow-2xl shadow-indigo-400/50"
+            className={`group relative ${assistantFabSizeClass} rounded-full flex items-center justify-center transition-all hover:scale-105 active:scale-95 shadow-2xl shadow-indigo-400/50`}
             aria-label={isChatOpen ? 'Close assistant' : 'Open assistant'}
           >
               <span className="absolute inset-0 rounded-full bg-gradient-to-tr from-indigo-500 to-purple-500 animate-ping opacity-20 duration-1000"></span>
               <span className="absolute inset-0 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 ring-4 ring-white/30"></span>
-              <div className="relative z-10 text-white transform transition-transform group-hover:rotate-12">{isChatOpen ? <X size={28} strokeWidth={3}/> : <Sparkles size={28} fill="currentColor" className="animate-pulse"/>}</div>
+              <div className="relative z-10 text-white transform transition-transform group-hover:rotate-12">{isChatOpen ? <X size={isPhone ? 24 : 28} strokeWidth={3}/> : <Sparkles size={isPhone ? 24 : 28} fill="currentColor" className="animate-pulse"/>}</div>
           </button>
       </div>
 
@@ -8145,4 +7962,5 @@ const StoreIcon = ({ size, className }: { size?: number, className?: string }) =
       <path d="M22 7v3a2 2 0 0 1-2 2v0a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12v0a2 2 0 0 1-2-2V7" />
     </svg>
 );
+
 

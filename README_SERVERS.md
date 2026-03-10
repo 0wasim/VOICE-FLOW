@@ -249,12 +249,6 @@ Install backend requirements:
 npm run backend:install
 ```
 
-Install optional LLVC requirements:
-
-```powershell
-npm run backend:install:llvc
-```
-
 Switch active TTS engine (bootstrap helper):
 
 ```powershell
@@ -293,4 +287,3 @@ Per-service Python interpreter env vars (optional):
 - `VF_PYTHON_BIN_MEDIA_BACKEND`
 - `VF_PYTHON_BIN_GEMINI_RUNTIME`
 - `VF_PYTHON_BIN_KOKORO_RUNTIME`
-- `VF_PYTHON_BIN_LLVC_RUNTIME` (must resolve to Python `3.11.x`)

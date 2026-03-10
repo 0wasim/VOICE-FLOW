@@ -61,6 +61,7 @@ interface KokoroLiveChunk {
 export interface GenerateSpeechOptions {
   context?: 'studio' | 'preview' | 'dubbing';
   preferLiveChunks?: boolean;
+  preferBrowserKokoro?: boolean;
 }
 
 const resolveGeminiApiKey = (settings: Pick<GenerationSettings, 'geminiApiKey'>): string => {
@@ -89,6 +90,8 @@ const formatRetryDelayHint = (retryAfterMs?: number): string => {
 
 const MAX_RUNTIME_ERROR_DETAIL_CHARS = 220;
 const RUNTIME_QUOTA_MESSAGE = 'Usage limit exceeded. Please check your API keys in settings.';
+const KOKORO_BROWSER_LIVE_CHUNK_MAX_CHARS = 900;
+const KOKORO_BROWSER_EMIT_YIELD_EVERY = 2;
 
 const collapseRuntimeErrorWhitespace = (value: string): string => {
   return String(value || '').replace(/\s+/g, ' ').trim();
@@ -118,6 +121,20 @@ const isRuntimeQuotaLikeError = (value: string): boolean => {
 
 const quotaRuntimeMessage = (retryAfterMs?: number): string => {
   return `${RUNTIME_QUOTA_MESSAGE}${formatRetryDelayHint(retryAfterMs)}`.trim();
+};
+
+const yieldToBrowserPaint = async (): Promise<void> => {
+  if (typeof window === 'undefined') {
+    await sleepMs(0);
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => resolve());
+      return;
+    }
+    window.setTimeout(() => resolve(), 0);
+  });
 };
 
 const normalizeRuntimeUserMessage = (value: string, retryAfterMs?: number): string => {
@@ -248,11 +265,7 @@ const STUDIO_CAST_TEXT_MODELS = [
   "gemini-2.5-flash",
 ];
 
-const TTS_MODELS_FALLBACK_BY_ENGINE: Record<'GEM' | 'GOOD' | 'NEURAL2', string[]> = {
-  GOOD: [
-    "gemini-2.5-flash-lite-preview-tts",
-    "gemini-2.5-flash-preview-tts",
-  ],
+const TTS_MODELS_FALLBACK_BY_ENGINE: Record<'GEM' | 'NEURAL2', string[]> = {
   NEURAL2: [
     "gemini-2.5-flash-preview-tts",
     "gemini-2.5-flash-lite-preview-tts",
@@ -265,7 +278,6 @@ const TTS_MODELS_FALLBACK_BY_ENGINE: Record<'GEM' | 'GOOD' | 'NEURAL2', string[]
 
 const resolveDirectTtsFallbackModels = (engine: string): string[] => {
   const normalized = String(engine || '').trim().toUpperCase();
-  if (normalized === 'GOOD') return [...TTS_MODELS_FALLBACK_BY_ENGINE.GOOD];
   if (normalized === 'NEURAL2') return [...TTS_MODELS_FALLBACK_BY_ENGINE.NEURAL2];
   return [...TTS_MODELS_FALLBACK_BY_ENGINE.GEM];
 };
@@ -2377,21 +2389,17 @@ export const generateSpeech = async (
   const allowPersonalGeminiBypass = Boolean(runtimeSettings.preferUserGeminiKey);
   const rawEngine = String(runtimeSettings.engine || 'GEM').trim().toUpperCase();
   const activeEngine =
-    rawEngine === 'GEMINI'
+    rawEngine === 'GEMINI' || rawEngine === 'GOOD' || rawEngine === 'GOOD_LITE' || rawEngine === 'PRIME' || rawEngine === 'PR'
       ? 'GEM'
-      : rawEngine === 'GOOD_RUNTIME' || rawEngine === 'GEMINI_2_5_LITE_TTS'
-        ? 'GOOD'
-      : rawEngine === 'NEURAL_2' || rawEngine === 'NURAL2' || rawEngine === 'NURAL_2'
+      : rawEngine === 'NEURAL_2' || rawEngine === 'NURAL2' || rawEngine === 'NURAL_2' || rawEngine === 'HD'
         ? 'NEURAL2'
-      : rawEngine === 'KOKORO_RUNTIME'
+      : rawEngine === 'KOKORO_RUNTIME' || rawEngine === 'BASIC' || rawEngine === 'BS'
         ? 'KOKORO'
         : rawEngine;
-  const usesGemRuntime = activeEngine === 'GEM' || activeEngine === 'GOOD' || activeEngine === 'NEURAL2';
+  const usesGemRuntime = activeEngine === 'GEM' || activeEngine === 'NEURAL2';
   const runtimeEngine: GenerationSettings['engine'] =
     activeEngine === 'KOKORO'
       ? 'KOKORO'
-      : activeEngine === 'GOOD'
-        ? 'GOOD'
       : activeEngine === 'NEURAL2'
         ? 'NEURAL2'
         : 'GEM';
@@ -2557,7 +2565,7 @@ export const generateSpeech = async (
   };
 
   const synthesizeViaBackendGateway = async (
-    engine: 'GEM' | 'GOOD' | 'NEURAL2' | 'KOKORO',
+    engine: 'GEM' | 'NEURAL2' | 'KOKORO',
     runtimeUrl: string,
     endpointPath: string,
     payload: Record<string, unknown>,
@@ -2726,7 +2734,7 @@ export const generateSpeech = async (
   };
 
   const maybeSynthesizePrimaryLongText = async (
-    engine: 'GEM' | 'GOOD' | 'NEURAL2' | 'KOKORO',
+    engine: 'GEM' | 'NEURAL2' | 'KOKORO',
     candidateText: string,
     synthesizeChunk: (
       chunkText: string,
@@ -3262,7 +3270,7 @@ export const generateSpeech = async (
 
   // --- KOKORO RUNTIME ---
   if (activeEngine === 'KOKORO') {
-    const useBrowserKokoro = shouldUseBrowserKokoroExecution(activeEngine, context);
+    const useBrowserKokoro = shouldUseBrowserKokoroExecution(activeEngine, context) && options?.preferBrowserKokoro !== false;
     if (useBrowserKokoro) {
       try {
         const { kokoroBrowserRuntime } = await loadKokoroBrowserRuntimeModule();
@@ -3271,30 +3279,37 @@ export const generateSpeech = async (
         const jobId = `kokoro-browser-${traceId}`;
         const startedAt = Date.now();
         let firstChunkAtMs = 0;
-        const chunkEmitTasks: Array<Promise<void>> = [];
+        const shouldEmitLiveChunks = options?.preferLiveChunks !== false
+          && processedText.length <= KOKORO_BROWSER_LIVE_CHUNK_MAX_CHARS;
+        let chunkEmitCount = 0;
+        let chunkEmitQueue = Promise.resolve();
 
         const emitChunk = (chunk: KokoroLiveChunk): void => {
-          const task = (async () => {
-            const chunkBuffer = ctx.createBuffer(1, chunk.audioData.length, Math.max(1, chunk.sampleRate));
-            chunkBuffer.copyToChannel(chunk.audioData, 0);
-            const chunkBlob = audioBufferToWav(chunkBuffer);
-            const chunkArray = await chunkBlob.arrayBuffer();
-            const audioBase64 = await arrayBufferToBase64(chunkArray);
-            emitGatewayAudioChunk({
-              jobId,
-              index: chunk.index,
-              engine: 'KOKORO',
-              contentType: 'audio/wav',
-              durationMs: chunk.durationMs,
-              textChars: Math.max(0, String(chunk.text || '').length),
-              traceId,
-              audioBase64,
+          chunkEmitQueue = chunkEmitQueue
+            .then(async () => {
+              if (chunkEmitCount > 0 && (chunkEmitCount % KOKORO_BROWSER_EMIT_YIELD_EVERY) === 0) {
+                await yieldToBrowserPaint();
+              }
+              const chunkBuffer = ctx.createBuffer(1, chunk.audioData.length, Math.max(1, chunk.sampleRate));
+              chunkBuffer.copyToChannel(chunk.audioData, 0);
+              const chunkBlob = audioBufferToWav(chunkBuffer);
+              const chunkArray = await chunkBlob.arrayBuffer();
+              const audioBase64 = await arrayBufferToBase64(chunkArray);
+              emitGatewayAudioChunk({
+                jobId,
+                index: chunk.index,
+                engine: 'KOKORO',
+                contentType: 'audio/wav',
+                durationMs: chunk.durationMs,
+                textChars: Math.max(0, String(chunk.text || '').length),
+                traceId,
+                audioBase64,
+              });
+              chunkEmitCount += 1;
+            })
+            .catch(() => {
+              // Best-effort live chunk emission.
             });
-          })();
-          chunkEmitTasks.push(task);
-          void task.catch(() => {
-            // Best-effort live chunk emission.
-          });
         };
 
         emitGatewayProgress({
@@ -3338,13 +3353,12 @@ export const generateSpeech = async (
                 progressPct: 22,
               });
             }
+            if (!shouldEmitLiveChunks) return;
             emitChunk(chunk);
           },
         });
 
-        if (chunkEmitTasks.length > 0) {
-          await Promise.all(chunkEmitTasks);
-        }
+        await chunkEmitQueue;
 
         emitGatewayProgress({
           jobId,

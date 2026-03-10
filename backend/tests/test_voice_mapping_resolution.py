@@ -31,7 +31,7 @@ def test_resolve_gem_runtime_voice_name_supports_alias_tokens() -> None:
 
 def test_resolve_mapped_profile_supports_normalized_tokens() -> None:
     profile_a = backend_app._resolve_mapped_profile("GEM", "\"v1\"", voice_name="\"Fenrir\"")
-    profile_b = backend_app._resolve_mapped_profile("GOOD", "v1", voice_name="fenrir")
+    profile_b = backend_app._resolve_mapped_profile("NEURAL2", "v1", voice_name="fenrir")
     assert isinstance(profile_a, dict)
     assert isinstance(profile_b, dict)
     assert str(profile_a.get("profileId") or "") == "p01_india_m_adult"

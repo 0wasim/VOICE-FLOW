@@ -59,7 +59,7 @@ const DEFAULT_OPEN_SECTIONS: Record<SectionKey, boolean> = {
   activity: false,
 };
 
-const ENGINE_ORDER: GenerationSettings['engine'][] = ['KOKORO', 'GOOD', 'NEURAL2', 'GEM'];
+const ENGINE_ORDER: GenerationSettings['engine'][] = ['KOKORO', 'NEURAL2', 'GEM'];
 
 const readSettingsBackendUrl = (): string => {
   const parsed = readStorageJson<{ mediaBackendUrl?: string }>(STORAGE_KEYS.settings);

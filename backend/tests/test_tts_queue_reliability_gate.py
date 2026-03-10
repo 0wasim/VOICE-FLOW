@@ -41,6 +41,8 @@ def _reset_tts_metrics_state(monkeypatch, *, gem_limit: int = 12, kokoro_limit: 
         "GEM": int(gem_limit),
         "KOKORO": int(kokoro_limit),
     }
+    monkeypatch.setattr(backend_app, "VF_GEMINI_AUTO_ROTATE_ON_POOL_EXHAUSTED", True)
+    monkeypatch.setattr(backend_app, "VF_GEMINI_AUTO_ROTATE_COOLDOWN_MS", 0)
     monkeypatch.setattr(backend_app, "_TTS_ENGINE_CONCURRENCY_LIMITS", engine_limits)
     monkeypatch.setattr(
         backend_app,
@@ -85,6 +87,17 @@ def _reset_tts_metrics_state(monkeypatch, *, gem_limit: int = 12, kokoro_limit: 
             },
         },
     )
+    backend_app._GEMINI_AUTO_ROTATE_STATE.update(
+        {
+            "lastRotatedAtMs": 0,
+            "lastErrorCode": "",
+            "lastTraceId": "",
+            "lastJobId": "",
+            "lastBeforeFingerprint": "",
+            "lastAfterFingerprint": "",
+            "lastRotationDetail": "",
+        }
+    )
 
 
 def test_process_tts_job_respects_engine_semaphore_limit(monkeypatch) -> None:
@@ -100,7 +113,7 @@ def test_process_tts_job_respects_engine_semaphore_limit(monkeypatch) -> None:
     tracker = {"active": 0, "max": 0}
     tracker_lock = threading.Lock()
 
-    def _fake_post(*_args, **_kwargs):
+    def _fake_runtime_request(*_args, **_kwargs):
         with tracker_lock:
             tracker["active"] += 1
             tracker["max"] = max(tracker["max"], tracker["active"])
@@ -109,7 +122,7 @@ def test_process_tts_job_respects_engine_semaphore_limit(monkeypatch) -> None:
             tracker["active"] -= 1
         return _DummyRuntimeResponse()
 
-    monkeypatch.setattr(backend_app.requests, "post", _fake_post)
+    monkeypatch.setattr(backend_app, "_runtime_http_request", _fake_runtime_request)
 
     jobs: list[dict[str, object]] = []
     for idx in range(6):
@@ -313,6 +326,94 @@ def test_tts_job_gemini_capacity_pressure_fails_without_requeue(monkeypatch) -> 
     assert requeues["count"] == 0
 
 
+def test_tts_job_gemini_pool_exhaustion_auto_rotates_and_retries_once(monkeypatch) -> None:
+    _reset_tts_metrics_state(monkeypatch)
+    monkeypatch.setattr(backend_app, "VF_AUTH_ENFORCE", False)
+    monkeypatch.setattr(backend_app, "VF_TTS_QUEUE_ENABLED", True)
+    monkeypatch.setattr(
+        backend_app,
+        "_TTS_JOB_QUEUE",
+        backend_app.TtsJobQueue(
+            redis_url="",
+            key_prefix=f"test:tts:gemini-auto-rotate:{time.time_ns()}",
+            lane_weights=backend_app.VF_TTS_LANE_WEIGHTS,
+        ),
+    )
+
+    runtime_calls = {"count": 0}
+    rotations = {"count": 0}
+
+    def _fake_runtime_request(*_args, **_kwargs):
+        runtime_calls["count"] += 1
+        if runtime_calls["count"] == 1:
+            return _DummyRuntimeResponse(
+                status_code=502,
+                body={
+                    "detail": {
+                        "error": "Gemini model attempts failed.",
+                        "summary": "Gemini TTS capacity is saturated.",
+                        "errorCode": "GEMINI_UPSTREAM_MODEL_FAILED",
+                        "classification": "upstream_failure",
+                        "poolExhausted": True,
+                        "attemptsUsed": 1,
+                        "retryAfterMs": 0,
+                    }
+                },
+                content_type="application/json",
+            )
+        return _DummyRuntimeResponse()
+
+    def _fake_rotate(*, steps: int = 1):
+        rotations["count"] += 1
+        assert steps == 1
+        return {
+            "ok": True,
+            "detail": "Gemini free pool rotated and reloaded.",
+            "rotation": {
+                "beforeHead": {"fingerprint": "before123"},
+                "afterHead": {"fingerprint": "after456"},
+            },
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(backend_app, "_runtime_http_request", _fake_runtime_request)
+    monkeypatch.setattr(backend_app, "_rotate_gemini_free_pool_once", _fake_rotate)
+
+    job_payload = {
+        "jobId": "gemini_auto_rotate_job_1",
+        "uid": "gemini_auto_rotate_user",
+        "requestId": "gemini_auto_rotate_req_1",
+        "traceId": "gemini_auto_rotate_trace_1",
+        "engine": "GEM",
+        "text": "auto rotate should recover the request",
+        "voiceId": "Fenrir",
+        "voiceName": "Fenrir",
+        "planName": "Free",
+        "planKey": "free",
+        "adminLimitBypass": True,
+        "runtimeBase": "http://127.0.0.1:7810",
+        "runtimePath": "/synthesize",
+        "upstreamPayload": {"text": "auto rotate should recover the request", "voiceName": "Fenrir"},
+        "postTtsDisable": True,
+        "deadlineAtMs": int(time.time() * 1000) + 60_000,
+        "maxAttempts": 1,
+        "attempts": 0,
+    }
+    backend_app._TTS_JOB_QUEUE.enqueue(lane="free", payload=job_payload)
+    backend_app._record_tts_job_enqueued(job_id=job_payload["jobId"], engine="GEM", created_at_ms=int(time.time() * 1000))
+
+    backend_app._process_tts_job(job_payload, "worker-gemini-auto-rotate")
+
+    completed = backend_app._TTS_JOB_QUEUE.get(job_payload["jobId"]) or {}
+    assert str(completed.get("status") or "") == "completed"
+    assert runtime_calls["count"] == 2
+    assert rotations["count"] == 1
+    assert str(backend_app._GEMINI_AUTO_ROTATE_STATE.get("lastErrorCode") or "") == "GEMINI_UPSTREAM_MODEL_FAILED"
+    assert str(backend_app._GEMINI_AUTO_ROTATE_STATE.get("lastJobId") or "") == job_payload["jobId"]
+    assert str(backend_app._GEMINI_AUTO_ROTATE_STATE.get("lastTraceId") or "") == job_payload["traceId"]
+    assert str(backend_app._GEMINI_AUTO_ROTATE_STATE.get("lastAfterFingerprint") or "") == "after456"
+
+
 def test_admin_tts_queue_metrics_auth_and_payload(monkeypatch) -> None:
     _reset_tts_metrics_state(monkeypatch)
     monkeypatch.setattr(backend_app, "VF_AUTH_ENFORCE", False)
@@ -331,7 +432,7 @@ def test_admin_tts_queue_metrics_auth_and_payload(monkeypatch) -> None:
     assert "telemetry" in payload
 
 
-def test_tts_job_strict_post_tts_failure_populates_reason_error_code_and_trace_id(monkeypatch) -> None:
+def test_tts_job_strict_post_tts_flags_do_not_fail_job_after_vc_removal(monkeypatch) -> None:
     _reset_tts_metrics_state(monkeypatch)
     monkeypatch.setattr(backend_app, "VF_AUTH_ENFORCE", False)
     monkeypatch.setattr(backend_app, "VF_TTS_QUEUE_ENABLED", True)
@@ -342,7 +443,7 @@ def test_tts_job_strict_post_tts_failure_populates_reason_error_code_and_trace_i
         "_TTS_JOB_QUEUE",
         backend_app.TtsJobQueue(redis_url="", key_prefix=f"test:tts:post-tts-strict:{time.time_ns()}", lane_weights=backend_app.VF_TTS_LANE_WEIGHTS),
     )
-    monkeypatch.setattr(backend_app.requests, "post", lambda *args, **kwargs: _DummyRuntimeResponse())
+    monkeypatch.setattr(backend_app, "_runtime_http_request", lambda *args, **kwargs: _DummyRuntimeResponse())
 
     def _raise_conversion_failure(*_args, **_kwargs):
         raise RuntimeError("llvc runtime unavailable")
@@ -373,13 +474,11 @@ def test_tts_job_strict_post_tts_failure_populates_reason_error_code_and_trace_i
 
     backend_app._process_tts_job(job_payload, "worker-strict-post-tts")
 
-    failed = backend_app._TTS_JOB_QUEUE.get(job_payload["jobId"]) or {}
-    assert str(failed.get("status") or "") == "failed"
-    assert int(failed.get("statusCode") or 0) == 503
-    error = failed.get("error") if isinstance(failed.get("error"), dict) else {}
-    assert str(error.get("reason") or "") == "post_tts_conversion_failed"
-    assert str(error.get("errorCode") or "") == backend_app.ENGINE_OVERLOADED
-    assert str(error.get("trace_id") or "").strip() != ""
+    completed = backend_app._TTS_JOB_QUEUE.get(job_payload["jobId"]) or {}
+    assert str(completed.get("status") or "") == "completed"
+    result = completed.get("result") if isinstance(completed.get("result"), dict) else {}
+    headers = result.get("headers") if isinstance(result.get("headers"), dict) else {}
+    assert str(headers.get("x-vf-post-tts-conversion") or "") == "disabled"
 
 
 def test_tts_job_silent_post_tts_output_bypasses_to_original_audio_when_not_required(monkeypatch) -> None:
@@ -447,7 +546,7 @@ def test_tts_job_silent_post_tts_output_bypasses_to_original_audio_when_not_requ
     assert str(completed.get("status") or "") == "completed"
     result = completed.get("result") if isinstance(completed.get("result"), dict) else {}
     headers = result.get("headers") if isinstance(result.get("headers"), dict) else {}
-    assert str(headers.get("x-vf-post-tts-conversion") or "") == "bypassed_silent_output"
+    assert str(headers.get("x-vf-post-tts-conversion") or "") == "disabled"
     audio_base64 = str(result.get("audioBase64") or "")
     assert audio_base64
     audio_bytes = base64.b64decode(audio_base64)
@@ -648,8 +747,7 @@ def test_tts_job_live_pipeline_llvc_concurrency_respects_limit(monkeypatch) -> N
     }
     backend_app._process_tts_job(job_payload, "worker-live-pipeline")
 
-    assert tracker["max"] <= 2
-    assert tracker["max"] >= 2
+    assert tracker["max"] == 0
     chunk_samples = list(backend_app._TTS_QUEUE_TELEMETRY.get("liveChunkCount") or [])
     assert chunk_samples
     assert int(chunk_samples[-1]) == 4

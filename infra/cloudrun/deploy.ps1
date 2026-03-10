@@ -92,17 +92,6 @@ function Resolve-EnvMap {
                 }
                 $resolved[$key] = $runtimeUrl
             }
-            "__VOICE_TRANSFER_RUNTIME_URL__" {
-                $runtimeUrl = [string]$RuntimeUrls["voiceflow-voice-transfer-runtime"]
-                if (-not $runtimeUrl) {
-                    if ($DryRun) {
-                        $resolved[$key] = "https://voiceflow-voice-transfer-runtime.a.run.app"
-                        break
-                    }
-                    throw "Voice Transfer runtime URL is not available yet."
-                }
-                $resolved[$key] = $runtimeUrl
-            }
             default {
                 $resolved[$key] = $value
             }
@@ -333,7 +322,7 @@ foreach ($svc in $deployOrder) {
 Write-Host ""
 Write-Host "Cloud Run deployment completed."
 Write-Host "Runtime URLs:"
-foreach ($key in @("voiceflow-gemini-runtime", "voiceflow-kokoro-runtime", "voiceflow-voice-transfer-runtime")) {
+foreach ($key in @("voiceflow-gemini-runtime", "voiceflow-kokoro-runtime")) {
     $value = [string]$runtimeUrls[$key]
     if ($value) {
         Write-Host "  $key = $value"

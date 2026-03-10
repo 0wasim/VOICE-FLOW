@@ -183,7 +183,7 @@ def test_tts_synthesize_blocks_gem_for_free_plan(monkeypatch) -> None:
     assert detail.get("errorCode") == "VF_TTS_ENGINE_PLAN_FORBIDDEN"
     assert detail.get("plan") == "Free"
     assert detail.get("engine") == "GEM"
-    assert set(detail.get("allowedEngines") or []) == {"KOKORO", "GOOD", "NEURAL2"}
+    assert set(detail.get("allowedEngines") or []) == {"KOKORO", "NEURAL2"}
 
 
 def test_tts_synthesize_reverts_usage_on_runtime_failure(monkeypatch) -> None:
@@ -205,7 +205,7 @@ def test_tts_synthesize_reverts_usage_on_runtime_failure(monkeypatch) -> None:
     headers = {"x-dev-uid": uid}
     failed_code, _ = _submit_tts_and_wait_status(
         client,
-        payload={"engine": "GOOD", "text": "runtime fail"},
+        payload={"engine": "NEURAL2", "text": "runtime fail"},
         headers=headers,
     )
     assert failed_code == 500

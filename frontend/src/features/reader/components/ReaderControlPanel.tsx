@@ -19,6 +19,7 @@ import type { ReaderPrimaryAction, ReaderSortOption, ReaderSurfaceFilter } from 
 import type { ReaderAuditModel } from './readerAudit';
 import type {
   ReaderAutoAdvanceProfile,
+  ReaderAudioEngine,
   ReaderContentFilter,
   ReaderPanelSection,
   ReaderProgressFilter,
@@ -55,13 +56,20 @@ interface ReaderControlPanelProps {
   targetLanguageDraft: string;
   pageViewModeDraft: 'original' | 'translated';
   ttsLanguageModeDraft: 'auto' | 'source' | 'target';
+  audioEngineDraft: ReaderAudioEngine;
+  audioEngineStatusLabel: string;
   readingModeDraft: string;
   autoAdvanceDraft: ReaderAutoAdvanceProfile;
+  narratorVoiceId: string;
   castDraft: Record<string, string>;
   castSpeakers: string[];
   multiSpeakerEnabled: boolean;
   multiSpeakerStatusLabel: string;
   isAutoAssigningCast: boolean;
+  activeDetectedUnitId: string;
+  activeDetectedText: string;
+  editedDetectedText: string;
+  hasEditedTextDirty: boolean;
   isSaving: boolean;
   isUploading: boolean;
   auditModel: ReaderAuditModel;
@@ -91,11 +99,16 @@ interface ReaderControlPanelProps {
   onSetTargetLanguageDraft: (value: string) => void;
   onSetPageViewModeDraft: (value: 'original' | 'translated') => void;
   onSetTtsLanguageModeDraft: (value: 'auto' | 'source' | 'target') => void;
+  onSetAudioEngineDraft: (value: ReaderAudioEngine) => void;
   onSetReadingModeDraft: (value: string) => void;
   onSetAutoAdvanceDraft: (value: ReaderAutoAdvanceProfile) => void;
+  onSetNarratorVoiceId: (value: string) => void;
   onCastDraftChange: (next: Record<string, string>) => void;
   onSetMultiSpeakerEnabled: (value: boolean) => void;
   onAutoAssignCast: () => void;
+  onEditedDetectedTextChange: (value: string) => void;
+  onApplyDetectedTextOverride: () => void;
+  onResetDetectedTextOverride: () => void;
   resolveMediaUrl: (url: string | undefined) => string;
   formatCompactStat: (item: ReaderCatalogItem | null) => string;
   formatProgressLabel: (item: ReaderCatalogItem | null) => string;
@@ -157,13 +170,20 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
   targetLanguageDraft,
   pageViewModeDraft,
   ttsLanguageModeDraft,
+  audioEngineDraft,
+  audioEngineStatusLabel,
   readingModeDraft,
   autoAdvanceDraft,
+  narratorVoiceId,
   castDraft,
   castSpeakers,
   multiSpeakerEnabled,
   multiSpeakerStatusLabel,
   isAutoAssigningCast,
+  activeDetectedUnitId,
+  activeDetectedText,
+  editedDetectedText,
+  hasEditedTextDirty,
   isSaving,
   isUploading,
   auditModel,
@@ -193,11 +213,16 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
   onSetTargetLanguageDraft,
   onSetPageViewModeDraft,
   onSetTtsLanguageModeDraft,
+  onSetAudioEngineDraft,
   onSetReadingModeDraft,
   onSetAutoAdvanceDraft,
+  onSetNarratorVoiceId,
   onCastDraftChange,
   onSetMultiSpeakerEnabled,
   onAutoAssignCast,
+  onEditedDetectedTextChange,
+  onApplyDetectedTextOverride,
+  onResetDetectedTextOverride,
   resolveMediaUrl,
   formatCompactStat,
   formatProgressLabel,
@@ -417,6 +442,19 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
           </select>
         </label>
 
+        <label className="vf-reader__field">
+          <span>Audio Engine</span>
+          <select
+            value={audioEngineDraft}
+            onChange={(event) => onSetAudioEngineDraft(event.target.value as ReaderAudioEngine)}
+            className="vf-reader__select"
+          >
+            <option value="tts_hd">TTS HD (Default)</option>
+            <option value="native_audio_dialog">Native Audio Dialog (Experimental)</option>
+          </select>
+          <small className="vf-reader__field-note">Status: {audioEngineStatusLabel}</small>
+        </label>
+
         {comicControlsVisible && (
           <>
             <label className="vf-reader__field">
@@ -440,6 +478,17 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
             </label>
           </>
         )}
+
+        <label className="vf-reader__field">
+          <span>Narrator Voice</span>
+          <select value={narratorVoiceId} onChange={(event) => onSetNarratorVoiceId(event.target.value)} className="vf-reader__select vf-theme-select">
+            {VOICES.map((voice) => (
+              <option key={voice.id} value={voice.id}>
+                {voice.name}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       <div className="vf-reader__sheet-block">
@@ -463,44 +512,80 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
           </button>
         </div>
 
-        <div className="vf-reader__section-header">
-          <div>
-            <div className="vf-reader__section-eyebrow">AI Cast</div>
-            <h3>{castSpeakers.length > 0 ? `${castSpeakers.length} speaker${castSpeakers.length === 1 ? '' : 's'}` : 'Narrator only'}</h3>
-          </div>
+        {multiSpeakerEnabled ? (
+          <>
+            <div className="vf-reader__section-header">
+              <div>
+                <div className="vf-reader__section-eyebrow">AI Cast</div>
+                <h3>{castSpeakers.length > 0 ? `${castSpeakers.length === 1 ? '1 speaker' : `${castSpeakers.length} speakers`}` : 'Narrator only'}</h3>
+              </div>
+              <button
+                type="button"
+                className="vf-reader__btn vf-reader__btn--secondary"
+                onClick={onAutoAssignCast}
+                disabled={castSpeakers.length === 0 || isAutoAssigningCast}
+              >
+                {isAutoAssigningCast ? <RefreshCw size={14} className="vf-reader__spin" /> : <Sparkles size={14} />}
+                AI Auto
+              </button>
+            </div>
+
+            <div className="vf-reader__cast-grid vf-reader__cast-grid--vertical">
+              {castSpeakers.map((speaker) => (
+                <label key={speaker} className="vf-reader__field">
+                  <span>{speaker}</span>
+                  <select
+                    value={castDraft[speaker] || VOICES[0]?.id || ''}
+                    onChange={(event) => onCastDraftChange({ ...castDraft, [speaker]: event.target.value })}
+                    className="vf-reader__select vf-theme-select"
+                  >
+                    {VOICES.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+          </>
+        ) : (
+          <p className="vf-reader__sheet-summary">Enable Multi-Speaker Mode to show cast & crew mapping controls.</p>
+        )}
+      </div>
+
+      <div className="vf-reader__sheet-block">
+        <div className="vf-reader__section-eyebrow">AI Detected Text</div>
+        <p className="vf-reader__sheet-summary">
+          {activeDetectedUnitId
+            ? `Editing ${activeDetectedUnitId}. Changes stay in this Reader session unless you overwrite again.`
+            : 'Play a window or panel to edit the currently detected text.'}
+        </p>
+        <textarea
+          className="vf-reader__input vf-reader__textarea"
+          rows={6}
+          value={editedDetectedText}
+          onChange={(event) => onEditedDetectedTextChange(event.target.value)}
+          placeholder={activeDetectedText || 'Detected text will appear here during playback.'}
+          disabled={!activeDetectedUnitId}
+        />
+        <div className="vf-reader__action-row">
+          <button
+            type="button"
+            className="vf-reader__btn vf-reader__btn--primary"
+            onClick={onApplyDetectedTextOverride}
+            disabled={!activeDetectedUnitId || !hasEditedTextDirty}
+          >
+            Apply Session Edit
+          </button>
           <button
             type="button"
             className="vf-reader__btn vf-reader__btn--secondary"
-            onClick={onAutoAssignCast}
-            disabled={!multiSpeakerEnabled || castSpeakers.length === 0 || isAutoAssigningCast}
+            onClick={onResetDetectedTextOverride}
+            disabled={!activeDetectedUnitId}
           >
-            {isAutoAssigningCast ? <RefreshCw size={14} className="vf-reader__spin" /> : <Sparkles size={14} />}
-            AI Auto
+            Reset Text
           </button>
-        </div>
-
-        {!multiSpeakerEnabled && (
-          <p className="vf-reader__sheet-summary">Enable Multi-Speaker Mode to edit cast mappings.</p>
-        )}
-
-        <div className={`vf-reader__cast-grid vf-reader__cast-grid--vertical ${multiSpeakerEnabled ? '' : 'vf-reader__cast-grid--disabled'}`}>
-          {castSpeakers.map((speaker) => (
-            <label key={speaker} className="vf-reader__field">
-              <span>{speaker}</span>
-              <select
-                value={castDraft[speaker] || VOICES[0]?.id || ''}
-                onChange={(event) => onCastDraftChange({ ...castDraft, [speaker]: event.target.value })}
-                className="vf-reader__select vf-theme-select"
-                disabled={!multiSpeakerEnabled}
-              >
-                {VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ))}
         </div>
       </div>
 
@@ -533,14 +618,14 @@ export const ReaderControlPanel: React.FC<ReaderControlPanelProps> = ({
           <input
             type="file"
             multiple
-            accept=".txt,.pdf,.epub,.cbz,.zip,.png,.jpg,.jpeg,.webp"
+            accept=".txt,.md,.docx,.pdf,.epub,.cbz,.zip,.png,.jpg,.jpeg,.webp"
             className="hidden"
             onChange={(event) => onFileSelection(Array.from(event.target.files || []))}
           />
           <UploadCloud size={18} />
           <div>
             <strong>{selectedFiles.length > 0 ? `${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'} selected` : 'Choose files to import'}</strong>
-            <p>TXT, PDF, EPUB, comic archives, or image sets.</p>
+            <p>TXT, MD, DOCX, PDF, EPUB, comic archives, or image sets.</p>
           </div>
         </label>
         <button

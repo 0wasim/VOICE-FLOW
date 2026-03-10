@@ -128,7 +128,10 @@ export const createReaderSession = async (
     targetLanguage?: string;
     pageViewMode?: 'original' | 'translated';
     ttsLanguageMode?: 'auto' | 'source' | 'target';
+    audioEngine?: 'tts_hd' | 'native_audio_dialog';
     multiSpeakerEnabled?: boolean;
+    voiceMode?: 'single' | 'multi';
+    narratorVoiceId?: string;
     forceNew?: boolean;
   }
 ): Promise<ReaderSession> => {
@@ -174,8 +177,17 @@ export const saveReaderSession = async (
     targetLanguage?: string;
     pageViewMode?: 'original' | 'translated';
     ttsLanguageMode?: 'auto' | 'source' | 'target';
+    audioEngine?: 'tts_hd' | 'native_audio_dialog';
     multiSpeakerEnabled?: boolean;
+    voiceMode?: 'single' | 'multi';
+    narratorVoiceId?: string;
+    unitOverrides?: Record<string, string>;
     musicTrackId?: string;
+    restoreState?: {
+      activeItemIndex?: number;
+      activeUnitId?: string;
+      viewportAnchor?: string;
+    };
   }
 ): Promise<ReaderSession> => {
   const data = await readerFetchJson<{ session: ReaderSession }>(

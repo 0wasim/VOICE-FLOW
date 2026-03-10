@@ -158,16 +158,16 @@ const normalizePlanNameForStats = (value: unknown): UserStats['planName'] => {
 const isPaidPlanName = (planName: UserStats['planName']): boolean =>
   planName === 'Starter' || planName === 'Creator' || planName === 'Pro' || planName === 'Scale' || planName === 'Enterprise';
 
-const normalizeAllowedEngines = (input: unknown): Array<'KOKORO' | 'GOOD' | 'NEURAL2' | 'GEM'> => {
-  if (!Array.isArray(input)) return ['KOKORO', 'GOOD', 'NEURAL2'];
-  const allowed = new Set<'KOKORO' | 'GOOD' | 'NEURAL2' | 'GEM'>();
+const normalizeAllowedEngines = (input: unknown): Array<'KOKORO' | 'NEURAL2' | 'GEM'> => {
+  if (!Array.isArray(input)) return ['KOKORO', 'NEURAL2'];
+  const allowed = new Set<'KOKORO' | 'NEURAL2' | 'GEM'>();
   input.forEach((value) => {
     const token = String(value || '').trim().toUpperCase();
-    if (token === 'KOKORO' || token === 'GOOD' || token === 'NEURAL2' || token === 'GEM') {
+    if (token === 'KOKORO' || token === 'NEURAL2' || token === 'GEM') {
       allowed.add(token);
     }
   });
-  return allowed.size > 0 ? Array.from(allowed) : ['KOKORO', 'GOOD', 'NEURAL2'];
+  return allowed.size > 0 ? Array.from(allowed) : ['KOKORO', 'NEURAL2'];
 };
 
 const normalizeStoredStats = (stored: any): UserStats => {
@@ -187,7 +187,6 @@ const normalizeStoredStats = (stored: any): UserStats => {
       ...(stored?.wallet || {}),
       spendableNowByEngine: {
         KOKORO: Math.max(0, Number(stored?.wallet?.spendableNowByEngine?.KOKORO ?? walletFallback.spendableNowByEngine.KOKORO)),
-        GOOD: Math.max(0, Number(stored?.wallet?.spendableNowByEngine?.GOOD ?? walletFallback.spendableNowByEngine.GOOD)),
         NEURAL2: Math.max(0, Number(stored?.wallet?.spendableNowByEngine?.NEURAL2 ?? walletFallback.spendableNowByEngine.NEURAL2)),
         GEM: Math.max(0, Number(stored?.wallet?.spendableNowByEngine?.GEM ?? walletFallback.spendableNowByEngine.GEM)),
       },
@@ -210,7 +209,6 @@ const mapEntitlementRatesToUsage = (
   const vfRates = entitlements?.limits?.vfRates || {};
   return {
     KOKORO: Number.isFinite(vfRates.KOKORO) ? Math.max(0, Number(vfRates.KOKORO)) : fallback.KOKORO,
-    GOOD: Number.isFinite(vfRates.GOOD) ? Math.max(0, Number(vfRates.GOOD)) : fallback.GOOD,
     NEURAL2: Number.isFinite(vfRates.NEURAL2) ? Math.max(0, Number(vfRates.NEURAL2)) : fallback.NEURAL2,
     GEM: Number.isFinite(vfRates.GEM) ? Math.max(0, Number(vfRates.GEM)) : fallback.GEM,
   };
@@ -248,10 +246,6 @@ const mapEntitlementsToStats = (entitlements: AccountEntitlements, prev: UserSta
             chars: Math.max(0, Number(dailyByEngine?.KOKORO?.chars || 0)),
             vf: Math.max(0, Number(dailyByEngine?.KOKORO?.vf || 0)),
           },
-          GOOD: {
-            chars: Math.max(0, Number(dailyByEngine?.GOOD?.chars || 0)),
-            vf: Math.max(0, Number(dailyByEngine?.GOOD?.vf || 0)),
-          },
           NEURAL2: {
             chars: Math.max(0, Number(dailyByEngine?.NEURAL2?.chars || 0)),
             vf: Math.max(0, Number(dailyByEngine?.NEURAL2?.vf || 0)),
@@ -273,10 +267,6 @@ const mapEntitlementsToStats = (entitlements: AccountEntitlements, prev: UserSta
             chars: Math.max(0, Number(monthlyByEngine?.KOKORO?.chars || 0)),
             vf: Math.max(0, Number(monthlyByEngine?.KOKORO?.vf || 0)),
           },
-          GOOD: {
-            chars: Math.max(0, Number(monthlyByEngine?.GOOD?.chars || 0)),
-            vf: Math.max(0, Number(monthlyByEngine?.GOOD?.vf || 0)),
-          },
           NEURAL2: {
             chars: Math.max(0, Number(monthlyByEngine?.NEURAL2?.chars || 0)),
             vf: Math.max(0, Number(monthlyByEngine?.NEURAL2?.vf || 0)),
@@ -295,7 +285,6 @@ const mapEntitlementsToStats = (entitlements: AccountEntitlements, prev: UserSta
       paidVfBalance: Math.max(0, Number(wallet.paidVfBalance || 0)),
       spendableNowByEngine: {
         KOKORO: Math.max(0, Number(wallet.spendableNowByEngine?.KOKORO || 0)),
-        GOOD: Math.max(0, Number(wallet.spendableNowByEngine?.GOOD || 0)),
         NEURAL2: Math.max(0, Number(wallet.spendableNowByEngine?.NEURAL2 || 0)),
         GEM: Math.max(0, Number(wallet.spendableNowByEngine?.GEM || 0)),
       },

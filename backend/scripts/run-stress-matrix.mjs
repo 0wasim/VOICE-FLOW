@@ -18,7 +18,6 @@ const steps = [
   { name: "audit:tts:hindi", args: ["run", "audit:tts:hindi"] },
   { name: "audit:tts:longtext:smoke", args: ["run", "audit:tts:longtext:smoke"] },
   { name: "audit:tts:longtext:matrix", args: ["run", "audit:tts:longtext:matrix"] },
-  { name: "test:tts:voice-transfer:multispeaker", args: ["run", "test:tts:voice-transfer:multispeaker"] },
   {
     name: "ci:reliability (gates on)",
     args: ["run", "ci:reliability"],
@@ -26,7 +25,6 @@ const steps = [
       VF_ENABLE_LOAD_GATE: "1",
       VF_ENABLE_LOAD_GATE_100: "1",
       VF_ENABLE_LIVE_AUDIT_GATE: "1",
-      VF_ENABLE_LLVC_MAPPING_AUDIT_GATE: "1",
     },
   },
   { name: "audit:tts:live:50", args: ["run", "audit:tts:live:50"] },

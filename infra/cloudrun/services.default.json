@@ -49,29 +49,6 @@
       "secretEnv": {}
     },
     {
-      "name": "voiceflow-voice-transfer-runtime",
-      "imageName": "voiceflow-voice-transfer-runtime",
-      "dockerfile": "infra/cloudrun/docker/Dockerfile.voice-transfer-runtime",
-      "ingress": "internal",
-      "allowUnauthenticated": true,
-      "minInstances": 0,
-      "maxInstances": 10,
-      "concurrency": 1,
-      "cpu": "4",
-      "memory": "8Gi",
-      "timeoutSeconds": 1200,
-      "executionEnvironment": "gen2",
-      "startupCpuBoost": true,
-      "cpuAlwaysAllocated": false,
-      "env": {
-        "PORT": "8080",
-        "VF_VOICE_TRANSFER_DEVICE": "cpu:0",
-        "VF_VOICE_TRANSFER_ONNX_PROVIDER": "openvino",
-        "CUDA_VISIBLE_DEVICES": ""
-      },
-      "secretEnv": {}
-    },
-    {
       "name": "voiceflow-api",
       "imageName": "voiceflow-backend",
       "dockerfile": "infra/cloudrun/docker/Dockerfile.backend",
@@ -97,11 +74,8 @@
         "VF_REDIS_URL": "__REDIS_URL__",
         "VF_GEMINI_RUNTIME_URL": "__GEMINI_RUNTIME_URL__",
         "VF_KOKORO_RUNTIME_URL": "__KOKORO_RUNTIME_URL__",
-        "VF_VOICE_TRANSFER_RUNTIME_URL": "__VOICE_TRANSFER_RUNTIME_URL__",
         "VF_WHISPER_DEVICE": "cpu",
         "VF_WHISPER_COMPUTE": "int8",
-        "VF_VOICE_TRANSFER_DEVICE": "cpu:0",
-        "VF_VOICE_TRANSFER_ONNX_PROVIDER": "openvino",
         "CUDA_VISIBLE_DEVICES": ""
       },
       "secretEnv": {
@@ -138,11 +112,8 @@
         "VF_REDIS_URL": "__REDIS_URL__",
         "VF_GEMINI_RUNTIME_URL": "__GEMINI_RUNTIME_URL__",
         "VF_KOKORO_RUNTIME_URL": "__KOKORO_RUNTIME_URL__",
-        "VF_VOICE_TRANSFER_RUNTIME_URL": "__VOICE_TRANSFER_RUNTIME_URL__",
         "VF_WHISPER_DEVICE": "cpu",
         "VF_WHISPER_COMPUTE": "int8",
-        "VF_VOICE_TRANSFER_DEVICE": "cpu:0",
-        "VF_VOICE_TRANSFER_ONNX_PROVIDER": "openvino",
         "CUDA_VISIBLE_DEVICES": ""
       },
       "secretEnv": {

@@ -16,6 +16,8 @@ interface ReaderPlaybackStageProps {
   pauseAutoSwipe: () => void;
   targetLanguageLabel: string;
   pageViewModeLabel: string;
+  audioEngineLabel: string;
+  audioEngineStatus: string;
 }
 
 const formatActiveHeadline = (activeItem: PlaylistItem | null): string =>
@@ -57,6 +59,8 @@ export const ReaderPlaybackStage: React.FC<ReaderPlaybackStageProps> = ({
   pauseAutoSwipe,
   targetLanguageLabel,
   pageViewModeLabel,
+  audioEngineLabel,
+  audioEngineStatus,
 }) => {
   const heroCover = resolveMediaUrl(session.coverUrl || sessionItem?.coverUrl);
   const progressLabel = session.contentKind === 'comic'
@@ -97,6 +101,8 @@ export const ReaderPlaybackStage: React.FC<ReaderPlaybackStageProps> = ({
             <span className="vf-reader__pill vf-reader__pill--muted">{progressLabel}</span>
             <span className="vf-reader__pill vf-reader__pill--muted">{pageViewModeLabel}</span>
             <span className="vf-reader__pill vf-reader__pill--muted">{targetLanguageLabel}</span>
+            <span className="vf-reader__pill vf-reader__pill--muted">{audioEngineLabel}</span>
+            <span className="vf-reader__pill vf-reader__pill--muted">Engine {audioEngineStatus}</span>
           </div>
           {session.prep ? (
             <div className={`vf-reader__prep-banner vf-reader__prep-banner--${prepTone}`}>
@@ -152,7 +158,9 @@ export const ReaderPlaybackStage: React.FC<ReaderPlaybackStageProps> = ({
                     <strong>Window {item.index + 1}</strong>
                     <span className="vf-reader__pill vf-reader__pill--muted">{status}</span>
                   </div>
-                  <p>{item.displayText || item.translatedText || item.sourceText || item.text || 'Preparing text...'}</p>
+                  <p className={isActive ? 'vf-reader__active-line' : undefined}>
+                    {item.displayText || item.translatedText || item.sourceText || item.text || 'Preparing text...'}
+                  </p>
                 </button>
               );
             })}
@@ -199,7 +207,9 @@ export const ReaderPlaybackStage: React.FC<ReaderPlaybackStageProps> = ({
                         <strong>Panel {panel.index + 1}</strong>
                         <span className="vf-reader__pill vf-reader__pill--muted">{status}</span>
                       </div>
-                      <p>{panel.displayText || panel.translatedText || panel.sourceText || panel.text || 'Preparing panel text...'}</p>
+                      <p className={isActive ? 'vf-reader__active-line' : undefined}>
+                        {panel.displayText || panel.translatedText || panel.sourceText || panel.text || 'Preparing panel text...'}
+                      </p>
                     </div>
                   </button>
                 );

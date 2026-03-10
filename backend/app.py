@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -29,7 +30,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Optional, Dict, List
 from urllib import error as urllib_error
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib import request as urllib_request
 from zoneinfo import ZoneInfo
 
@@ -38,7 +39,7 @@ from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 try:
     from PIL import Image  # type: ignore
 except Exception:
@@ -97,12 +98,6 @@ from services.reader_domain import (
     fallback_catalog_items,
     guess_panel_emotion,
     guess_panel_sfx,
-    is_open_license_string,
-    language_matches_region,
-    normalize_catalog_language,
-    normalize_internet_archive_item,
-    normalize_mediawiki_item,
-    normalize_openlibrary_item,
     normalize_reader_catalog_item,
     normalize_reader_content_kind,
     normalize_reader_direction,
@@ -230,6 +225,26 @@ VF_READER_TRANSLATION_MODEL = (
     str(os.getenv("VF_READER_TRANSLATION_MODEL") or "gemini-2.5-flash").strip()
     or "gemini-2.5-flash"
 )
+VF_READER_IMPORTS_ONLY = (
+    (os.getenv("VF_READER_IMPORTS_ONLY") or "1").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+VF_READER_TTS_PRIMARY_MODEL = (
+    str(os.getenv("VF_READER_TTS_PRIMARY_MODEL") or "gemini-3.1-lite").strip()
+    or "gemini-3.1-lite"
+)
+VF_READER_TTS_FALLBACK_MODEL = (
+    str(os.getenv("VF_READER_TTS_FALLBACK_MODEL") or "gemini-2.5-flash").strip()
+    or "gemini-2.5-flash"
+)
+VF_READER_NATIVE_AUDIO_ENABLED = (
+    (os.getenv("VF_READER_NATIVE_AUDIO_ENABLED") or "1").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
+VF_READER_NATIVE_AUDIO_MODEL = (
+    str(os.getenv("VF_READER_NATIVE_AUDIO_MODEL") or "gemini-2.5-flash-native-audio-preview-12-2025").strip()
+    or "gemini-2.5-flash-native-audio-preview-12-2025"
+)
 VF_READER_TRANSLATION_BATCH_SIZE_BOOK = max(
     1,
     int((os.getenv("VF_READER_TRANSLATION_BATCH_SIZE_BOOK") or "3").strip() or "3"),
@@ -249,6 +264,41 @@ VF_READER_TRANSLATION_MIN_BOOK_WINDOWS = max(
 VF_READER_TRANSLATION_MIN_COMIC_PANELS = max(
     1,
     int((os.getenv("VF_READER_TRANSLATION_MIN_COMIC_PANELS") or "5").strip() or "5"),
+)
+VF_READER_UPLOAD_MAX_FILE_BYTES = max(
+    512 * 1024,
+    int((os.getenv("VF_READER_UPLOAD_MAX_FILE_BYTES") or "26214400").strip() or "26214400"),
+)
+VF_READER_UPLOAD_MAX_TOTAL_BYTES = max(
+    VF_READER_UPLOAD_MAX_FILE_BYTES,
+    int((os.getenv("VF_READER_UPLOAD_MAX_TOTAL_BYTES") or "73400320").strip() or "73400320"),
+)
+VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES = max(
+    1,
+    int((os.getenv("VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES") or "240").strip() or "240"),
+)
+VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES = max(
+    64 * 1024,
+    int((os.getenv("VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES") or "10485760").strip() or "10485760"),
+)
+VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES = max(
+    VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES,
+    int(
+        (os.getenv("VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES") or "157286400").strip()
+        or "157286400"
+    ),
+)
+VF_READER_UPLOAD_MAX_PAGE_ROWS = max(
+    1,
+    int((os.getenv("VF_READER_UPLOAD_MAX_PAGE_ROWS") or "360").strip() or "360"),
+)
+VF_READER_UPLOAD_MAX_OCR_IMAGES = max(
+    1,
+    int((os.getenv("VF_READER_UPLOAD_MAX_OCR_IMAGES") or "140").strip() or "140"),
+)
+VF_READER_UPLOAD_MAX_OCR_SECONDS = max(
+    1.0,
+    float((os.getenv("VF_READER_UPLOAD_MAX_OCR_SECONDS") or "45").strip() or "45"),
 )
 ENABLE_SOURCE_SEPARATION = (
     (os.getenv("VF_ENABLE_SOURCE_SEPARATION") or "1").strip().lower()
@@ -287,14 +337,9 @@ if not _raw_llvc_runtime_urls:
     _raw_llvc_runtime_urls = [LLVC_RUNTIME_URL]
 VF_LLVC_RUNTIME_URLS: tuple[str, ...] = tuple(dict.fromkeys(_raw_llvc_runtime_urls))
 GEMINI_RUNTIME_ADMIN_TOKEN = (os.getenv("GEMINI_RUNTIME_ADMIN_TOKEN") or "").strip()
-VF_TTS_POST_LLVC_ENABLED = (
-    (os.getenv("VF_TTS_POST_VOICE_TRANSFER_ENABLED") or "1").strip().lower()
-    in {"1", "true", "yes", "on"}
-)
-VF_TTS_POST_LLVC_REQUIRED = (
-    (os.getenv("VF_TTS_POST_VOICE_TRANSFER_REQUIRED") or "0").strip().lower()
-    in {"1", "true", "yes", "on"}
-)
+# VC/post-TTS voice-transfer conversion was removed. Keep flags hard-disabled for safety.
+VF_TTS_POST_LLVC_ENABLED = False
+VF_TTS_POST_LLVC_REQUIRED = False
 VF_TTS_POST_LLVC_TIMEOUT_SEC = max(
     15,
     int((os.getenv("VF_TTS_POST_VOICE_TRANSFER_TIMEOUT_SEC") or "180").strip() or "180"),
@@ -469,7 +514,6 @@ VF_STRIPE_WEBHOOK_ALLOW_UNSIGNED = (
 VF_DAILY_GENERATION_LIMIT = max(1, int((os.getenv("VF_DAILY_GENERATION_LIMIT") or "30").strip() or "30"))
 ENGINE_TIER_REGISTRY: dict[str, dict[str, Any]] = {
     "KOKORO": {"label": "BASIC", "rate": 0.7},
-    "GOOD": {"label": "GOOD", "rate": 1.0},
     "NEURAL2": {"label": "HD", "rate": 1.2},
     "GEM": {"label": "PRIME", "rate": 1.5},
 }
@@ -478,10 +522,9 @@ VF_ENGINE_RATES = {
     for engine, meta in ENGINE_TIER_REGISTRY.items()
 }
 TTS_ENGINE_KEYS: tuple[str, ...] = tuple(VF_ENGINE_RATES.keys())
-GEM_RUNTIME_ENGINE_KEYS = frozenset({"GEM", "GOOD", "NEURAL2"})
+GEM_RUNTIME_ENGINE_KEYS = frozenset({"GEM", "NEURAL2"})
 FREE_TIER_ALLOWED_VOICE_IDS: dict[str, tuple[str, ...]] = {
     "GEM": ("v2", "v4", "v6", "v8", "v10", "v1", "v3", "v5", "v7", "v9"),
-    "GOOD": ("v2", "v4", "v6", "v8", "v10", "v1", "v3", "v5", "v7", "v9"),
     "NEURAL2": ("v2", "v4", "v6", "v8", "v10", "v1", "v3", "v5", "v7", "v9"),
     "KOKORO": (
         "af_heart",
@@ -517,7 +560,7 @@ PLAN_PRICE_POLICY: dict[str, dict[str, int]] = {
     "scale": {"firstCycleInr": 4300, "recurringInr": 3440},
 }
 PLAN_FEATURE_FLAGS: dict[str, dict[str, Any]] = {
-    "free": {"allowedEngines": ("KOKORO", "GOOD", "NEURAL2"), "earlyAccess": False},
+    "free": {"allowedEngines": ("KOKORO", "NEURAL2"), "earlyAccess": False},
     "starter": {"allowedEngines": tuple(TTS_ENGINE_KEYS), "earlyAccess": False},
     "creator": {"allowedEngines": tuple(TTS_ENGINE_KEYS), "earlyAccess": False},
     "pro": {"allowedEngines": tuple(TTS_ENGINE_KEYS), "earlyAccess": False},
@@ -769,7 +812,6 @@ READER_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
 TTS_ENGINE_HEALTH_URLS = {
     "GEM": "http://127.0.0.1:7810/health",
-    "GOOD": "http://127.0.0.1:7810/health",
     "NEURAL2": "http://127.0.0.1:7810/health",
     "KOKORO": "http://127.0.0.1:7820/health",
 }
@@ -779,7 +821,6 @@ TTS_ENGINE_CAPABILITIES_URLS = {
 }
 DUBBING_PREPARE_ENGINE_WAIT_MS = {
     "GEM": max(5_000, int((os.getenv("VF_DUBBING_PREPARE_WAIT_GEM_MS") or "20000").strip() or "20000")),
-    "GOOD": max(5_000, int((os.getenv("VF_DUBBING_PREPARE_WAIT_GEM_MS") or "20000").strip() or "20000")),
     "NEURAL2": max(5_000, int((os.getenv("VF_DUBBING_PREPARE_WAIT_GEM_MS") or "20000").strip() or "20000")),
     "KOKORO": max(5_000, int((os.getenv("VF_DUBBING_PREPARE_WAIT_KOKORO_MS") or "90000").strip() or "90000")),
 }
@@ -790,14 +831,19 @@ DUBBING_PREPARE_POLL_INTERVAL_MS = max(
 TTS_ENGINE_ALIASES = {
     "GEM": "GEM",
     "GEMINI": "GEM",
-    "GOOD": "GOOD",
-    "GOOD_RUNTIME": "GOOD",
-    "GEMINI_2_5_LITE_TTS": "GOOD",
+    "GOOD": "GEM",
+    "GOOD_LITE": "GEM",
+    "PRIME": "GEM",
+    "PR": "GEM",
     "NEURAL2": "NEURAL2",
     "NEURAL_2": "NEURAL2",
     "NURAL2": "NEURAL2",
     "NURAL_2": "NEURAL2",
+    "HD": "NEURAL2",
     "KOKORO": "KOKORO",
+    "KOKORO_RUNTIME": "KOKORO",
+    "BASIC": "KOKORO",
+    "BS": "KOKORO",
 }
 ENGINE_DISPLAY_NAMES = {
     engine: str(meta.get("label") or engine).strip().upper() or engine
@@ -818,7 +864,6 @@ RUNTIME_LOG_FILES = {
     "media-backend": RUNTIME_LOG_DIR / "media-backend.log",
     "gemini-runtime": RUNTIME_LOG_DIR / "gemini-runtime.log",
     "kokoro-runtime": RUNTIME_LOG_DIR / "kokoro-runtime.log",
-    "voice-transfer-runtime": RUNTIME_LOG_DIR / "voice-transfer-runtime.log",
 }
 RUNTIME_LOG_ALIASES = {
     "backend": "media-backend",
@@ -829,8 +874,6 @@ RUNTIME_LOG_ALIASES = {
     "gemini-runtime": "gemini-runtime",
     "kokoro": "kokoro-runtime",
     "kokoro-runtime": "kokoro-runtime",
-    "voice-transfer": "voice-transfer-runtime",
-    "voice-transfer-runtime": "voice-transfer-runtime",
 }
 RUNTIME_LOG_MAX_BYTES = 262_144
 RUNTIME_LOG_MAX_LINES = 400
@@ -948,6 +991,13 @@ VF_TTS_QUEUE_KEY_PREFIX = str(os.getenv("VF_TTS_QUEUE_KEY_PREFIX") or "vf:tts:jo
 VF_TTS_RUNTIME_TIMEOUT_SEC = max(
     10,
     int((os.getenv("VF_TTS_RUNTIME_TIMEOUT_SEC") or "240").strip() or "240"),
+)
+VF_GEMINI_AUTO_ROTATE_ON_POOL_EXHAUSTED = str(
+    os.getenv("VF_GEMINI_AUTO_ROTATE_ON_POOL_EXHAUSTED") or "1"
+).strip().lower() not in {"0", "false", "no", "off"}
+VF_GEMINI_AUTO_ROTATE_COOLDOWN_MS = max(
+    0,
+    int((os.getenv("VF_GEMINI_AUTO_ROTATE_COOLDOWN_MS") or "15000").strip() or "15000"),
 )
 VF_TTS_LANE_WEIGHTS = {
     "pro_plus": 10,
@@ -3093,15 +3143,23 @@ _MEDIA_HEALTH_LOCK = threading.Lock()
 _MEDIA_HEALTH_REFRESH_THREAD: Optional[threading.Thread] = None
 _MEDIA_HEALTH_CACHE_UPDATED_AT_MS = 0
 _MEDIA_HEALTH_CACHE: dict[str, Any] = {}
+TTS_STATUS_CACHE_READY_TTL_MS = max(
+    1000,
+    int((os.getenv("VF_TTS_STATUS_CACHE_READY_TTL_MS") or "30000").strip() or "30000"),
+)
+TTS_STATUS_CACHE_DEGRADED_TTL_MS = max(
+    1000,
+    int((os.getenv("VF_TTS_STATUS_CACHE_DEGRADED_TTL_MS") or "5000").strip() or "5000"),
+)
+_TTS_STATUS_CACHE_LOCK = threading.Condition()
+_TTS_STATUS_CACHE: dict[str, dict[str, Any]] = {}
+_TTS_STATUS_CACHE_INFLIGHT: set[str] = set()
 
 
 def _default_media_health_payload(*, status: str = "warming") -> dict[str, Any]:
-    fallback_available = bool(ENABLE_LLVC_FALLBACK)
-    current_model = llvc_runtime.current_model()
-    source_status = "disabled" if not ENABLE_SOURCE_SEPARATION else status
-    lipsync_asset_ready = bool(VF_DUB_WAV2LIP_ONNX_PATH.exists())
     return {
         "ok": True,
+        "coreReady": False,
         "ready": False,
         "status": status,
         "generatedAtMs": _now_ms(),
@@ -3111,20 +3169,6 @@ def _default_media_health_payload(*, status: str = "warming") -> dict[str, Any]:
             "error": None,
             "status": status,
         },
-        "voiceTransfer": {
-            "available": fallback_available,
-            "ready": fallback_available,
-            "currentModel": current_model or (LLVC_FALLBACK_MODEL_ID if fallback_available else None),
-            "resolvedModelId": None,
-            "backendMode": "w_okada_rvc_onnx",
-            "modelsDir": str(MODELS_DIR),
-            "error": llvc_runtime.import_error,
-            "fallbackAvailable": fallback_available,
-            "fallbackModel": LLVC_FALLBACK_MODEL_ID if fallback_available else None,
-            "conversionPolicies": sorted(VOICE_CONVERSION_POLICIES),
-            "runtimeUrl": LLVC_RUNTIME_URL,
-            "status": "fallback" if fallback_available else status,
-        },
         "whisper": {
             "loaded": whisper_runtime.model is not None,
             "model": WHISPER_MODEL_SIZE,
@@ -3132,34 +3176,6 @@ def _default_media_health_payload(*, status: str = "warming") -> dict[str, Any]:
             "compute": WHISPER_COMPUTE,
             "error": whisper_runtime.import_error,
             "supportedLanguages": sorted(SUPPORTED_TRANSCRIBE_LANGUAGE_CODES),
-        },
-        "sourceSeparation": {
-            "enabled": ENABLE_SOURCE_SEPARATION,
-            "available": False,
-            "model": VF_DUB_PHASE1_MODEL,
-            "device": SEPARATION_DEVICE,
-            "cacheDir": str(SEPARATION_CACHE_DIR),
-            "dereverbModel": VF_DUB_DEREVERB_MODEL,
-            "dereverbReady": False,
-            "error": None,
-            "status": source_status,
-        },
-        "lipsync": {
-            "runtime": "wav2lip-onnx",
-            "assetPath": str(VF_DUB_WAV2LIP_ONNX_PATH),
-            "assetReady": lipsync_asset_ready,
-            "lpipsAssetPath": str(VF_DUB_LPIPS_ASSET_PATH),
-            "lpipsReady": bool(VF_DUB_LPIPS_ASSET_PATH.exists()),
-            "ready": lipsync_asset_ready,
-        },
-        "videoPipelineAssets": {
-            "manifestPath": str(VIDEO_PIPELINE_ASSET_SOURCE_MANIFEST),
-            "downloadManifestPath": str(VIDEO_PIPELINE_ASSET_DOWNLOAD_MANIFEST),
-            "requiredMissing": [],
-            "optionalMissing": [],
-            "ready": False,
-            "assets": [],
-            "status": status,
         },
     }
 
@@ -3177,45 +3193,11 @@ def _run_media_health_refresh() -> None:
         except Exception as exc:
             ffmpeg_error = str(exc)
 
-        llvc_available = False
-        llvc_ready = False
-        llvc_error = llvc_runtime.import_error
-        current_model = llvc_runtime.current_model()
-        llvc_models_dir = str(MODELS_DIR)
-        llvc_backend_mode: Optional[str] = None
-        llvc_resolved_model_id: Optional[str] = None
-        llvc_status = "warming"
-        try:
-            llvc_payload = llvc_runtime.health_payload(refresh=True, timeout_sec=0.75)
-            nested = llvc_payload.get("voiceTransfer") if isinstance(llvc_payload.get("voiceTransfer"), dict) else {}
-            llvc_available = bool(nested.get("available"))
-            llvc_ready = bool(nested.get("ready")) or bool(nested.get("available") and nested.get("fallbackAvailable"))
-            current_model = str(nested.get("currentModel") or current_model or "").strip() or current_model
-            llvc_models_dir = str(nested.get("modelsDir") or llvc_models_dir)
-            llvc_error = str(nested.get("error") or "").strip() or None
-            llvc_backend_mode = str(nested.get("backendMode") or "").strip() or None
-            llvc_resolved_model_id = str(nested.get("resolvedModelId") or "").strip() or None
-            llvc_status = str(llvc_payload.get("status") or nested.get("detail") or "").strip() or ("ready" if llvc_ready else "degraded")
-        except Exception as exc:
-            llvc_available = False
-            llvc_ready = False
-            llvc_error = str(exc)
-            llvc_status = "degraded"
-
-        source_separation_available = source_separation_runtime.ensure_available()
-        source_separation_error = source_separation_runtime.import_error
-        video_assets = _video_pipeline_assets_status()
-        dereverb_ready = bool(VF_DUB_DEREVERB_MODEL) and any(
-            str(item.get("id") or "").strip().lower().startswith("dereverb")
-            and bool(item.get("exists"))
-            for item in list(video_assets.get("assets") or [])
-        )
-        lipsync_ready = bool(VF_DUB_WAV2LIP_ONNX_PATH.exists())
-
-        fallback_available = bool(ENABLE_LLVC_FALLBACK and ffmpeg_ok)
-        overall_ready = ffmpeg_ok and (source_separation_available or not ENABLE_SOURCE_SEPARATION) and bool(video_assets.get("ready"))
+        core_ready = ffmpeg_ok
+        overall_ready = core_ready
         response = {
             "ok": True,
+            "coreReady": core_ready,
             "ready": overall_ready,
             "status": "ready" if overall_ready else "degraded",
             "generatedAtMs": _now_ms(),
@@ -3225,20 +3207,6 @@ def _run_media_health_refresh() -> None:
                 "error": ffmpeg_error,
                 "status": "ready" if ffmpeg_ok else "degraded",
             },
-            "voiceTransfer": {
-                "available": llvc_available or fallback_available,
-                "ready": llvc_ready or fallback_available,
-                "currentModel": current_model or (LLVC_FALLBACK_MODEL_ID if fallback_available else None),
-                "resolvedModelId": llvc_resolved_model_id,
-                "backendMode": llvc_backend_mode or "w_okada_rvc_onnx",
-                "modelsDir": llvc_models_dir,
-                "error": llvc_error,
-                "fallbackAvailable": fallback_available,
-                "fallbackModel": LLVC_FALLBACK_MODEL_ID if fallback_available else None,
-                "conversionPolicies": sorted(VOICE_CONVERSION_POLICIES),
-                "runtimeUrl": LLVC_RUNTIME_URL,
-                "status": "ready" if (llvc_ready or fallback_available) else llvc_status,
-            },
             "whisper": {
                 "loaded": whisper_runtime.model is not None,
                 "model": WHISPER_MODEL_SIZE,
@@ -3246,33 +3214,6 @@ def _run_media_health_refresh() -> None:
                 "compute": WHISPER_COMPUTE,
                 "error": whisper_runtime.import_error,
                 "supportedLanguages": sorted(SUPPORTED_TRANSCRIBE_LANGUAGE_CODES),
-            },
-            "sourceSeparation": {
-                "enabled": ENABLE_SOURCE_SEPARATION,
-                "available": source_separation_available,
-                "model": VF_DUB_PHASE1_MODEL,
-                "device": SEPARATION_DEVICE,
-                "cacheDir": str(SEPARATION_CACHE_DIR),
-                "dereverbModel": VF_DUB_DEREVERB_MODEL,
-                "dereverbReady": dereverb_ready,
-                "error": source_separation_error,
-                "status": (
-                    "disabled"
-                    if not ENABLE_SOURCE_SEPARATION
-                    else "ready" if source_separation_available else "degraded"
-                ),
-            },
-            "lipsync": {
-                "runtime": "wav2lip-onnx",
-                "assetPath": str(VF_DUB_WAV2LIP_ONNX_PATH),
-                "assetReady": bool(VF_DUB_WAV2LIP_ONNX_PATH.exists()),
-                "lpipsAssetPath": str(VF_DUB_LPIPS_ASSET_PATH),
-                "lpipsReady": bool(VF_DUB_LPIPS_ASSET_PATH.exists()),
-                "ready": lipsync_ready,
-            },
-            "videoPipelineAssets": {
-                **video_assets,
-                "status": "ready" if bool(video_assets.get("ready")) else "degraded",
             },
         }
     except Exception as exc:
@@ -3536,6 +3477,16 @@ def _runtime_http_request(method: str, url: str, **kwargs: Any) -> requests.Resp
 _GEMINI_POOLS_LOCK = threading.Lock()
 _GEMINI_POOLS_CACHE: Optional[dict[str, Any]] = None
 _GEMINI_POOLS_META: dict[str, Any] = {}
+_GEMINI_AUTO_ROTATE_LOCK = threading.Lock()
+_GEMINI_AUTO_ROTATE_STATE: dict[str, Any] = {
+    "lastRotatedAtMs": 0,
+    "lastErrorCode": "",
+    "lastTraceId": "",
+    "lastJobId": "",
+    "lastBeforeFingerprint": "",
+    "lastAfterFingerprint": "",
+    "lastRotationDetail": "",
+}
 _ADMIN_USAGE_LOCK = threading.Lock()
 _ADMIN_USAGE_RECENT_EVENTS: deque[dict[str, Any]] = deque()
 _ADMIN_USAGE_TOTALS: dict[str, dict[str, Any]] = {}
@@ -6346,7 +6297,11 @@ def _notification_emit_tts_job_terminal(job: dict[str, Any], *, status: str, det
     if not uid:
         return
     job_id = str(safe_job.get("jobId") or safe_job.get("requestId") or "").strip()
-    engine = str(safe_job.get("engine") or "GEM").strip().upper() or "GEM"
+    raw_engine = str(safe_job.get("engine") or "GEM").strip()
+    try:
+        engine = _normalize_engine_name(raw_engine or "GEM")
+    except Exception:
+        engine = "GEM"
     created_at_ms = max(0, int(safe_job.get("createdAtMs") or 0))
     finished_at_ms = max(created_at_ms, int(safe_job.get("finishedAtMs") or int(time.time() * 1000)))
     duration_ms = max(0, finished_at_ms - created_at_ms)
@@ -6388,54 +6343,6 @@ def _notification_emit_tts_job_terminal(job: dict[str, Any], *, status: str, det
         email_eligible=email_eligible,
         email_pref_key="emailAsyncJobs",
         metadata={"jobId": job_id, "engine": engine, "durationMs": duration_ms, "status": safe_status},
-    )
-
-
-def _notification_emit_dubbing_job_terminal(job: dict[str, Any]) -> None:
-    safe_job = dict(job or {})
-    uid = str(safe_job.get("uid") or "").strip()
-    if not uid:
-        return
-    job_id = str(safe_job.get("id") or safe_job.get("jobId") or "").strip()
-    safe_status = str(safe_job.get("status") or "").strip().lower()
-    created_at_ms = max(0, int(safe_job.get("createdAt") or 0))
-    finished_at_ms = max(created_at_ms, int(safe_job.get("updatedAt") or int(time.time() * 1000)))
-    duration_ms = max(0, finished_at_ms - created_at_ms)
-    error_detail = str(safe_job.get("error") or "").strip()
-    if safe_status == "completed":
-        event_code = "dubbing.job.completed"
-        title = "Dubbing Job Complete"
-        message = "Your dubbing job completed successfully."
-        severity = "success"
-        email_eligible = True
-    elif safe_status == "cancelled":
-        event_code = "dubbing.job.cancelled"
-        title = "Dubbing Job Cancelled"
-        message = "Your dubbing job was cancelled."
-        severity = "info"
-        email_eligible = False
-    else:
-        event_code = "dubbing.job.failed"
-        title = "Dubbing Job Failed"
-        message = "Your dubbing job failed."
-        severity = "error"
-        email_eligible = True
-    _notification_emit_persisted(
-        uid,
-        event_code=event_code,
-        title=title,
-        message=message,
-        details=f"jobId={job_id}\ndurationMs={duration_ms}\n{error_detail}".strip(),
-        severity=severity,
-        category="activity",
-        entity_key=job_id,
-        dedupe_key=f"{event_code}::{job_id or 'unknown'}",
-        sticky=safe_status == "failed",
-        action_label="Open Dubbing",
-        action_target={"screen": "main", "tab": "DUBBING", "jobId": job_id},
-        email_eligible=email_eligible,
-        email_pref_key="emailAsyncJobs",
-        metadata={"jobId": job_id, "durationMs": duration_ms, "status": safe_status},
     )
 
 
@@ -7391,6 +7298,10 @@ class GeminiApiPoolsUpdateRequest(BaseModel):
     sourcePolicy: Optional[dict[str, Any]] = None
 
 
+class GeminiApiPoolRotateRequest(BaseModel):
+    steps: int = Field(default=1, ge=1, le=10_000)
+
+
 class TtsSynthesizeRequest(BaseModel):
     engine: str = "GEM"
     text: str
@@ -7512,6 +7423,10 @@ class AiGenerateTextRequest(BaseModel):
 
 
 def _ai_ops_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
@@ -8918,16 +8833,18 @@ def _ai_ops_execute_action(
                 }
             )
         elif normalized_action == "refresh_gemini_pool":
-            key_pool = _resolve_gemini_fallback_key_pool()
-            if not key_pool:
-                raise RuntimeError("Gemini key pool is empty.")
-            BACKEND_GEMINI_ALLOCATOR.ensure_keys(key_pool)
-            snapshot = BACKEND_GEMINI_ALLOCATOR.snapshot(key_pool)
+            rotation_result = _rotate_gemini_free_pool_once(steps=1)
             execution.update(
                 {
-                    "ok": True,
-                    "detail": "Gemini key pool refreshed.",
-                    "pool": snapshot.get("pool") if isinstance(snapshot, dict) else {},
+                    "ok": bool(rotation_result.get("ok")),
+                    "detail": str(rotation_result.get("detail") or "Gemini free pool rotated and reloaded."),
+                    "pool": (
+                        (rotation_result.get("backend") or {}).get("pool")
+                        if isinstance(rotation_result.get("backend"), dict)
+                        else {}
+                    ),
+                    "rotation": dict(rotation_result.get("rotation") or {}),
+                    "runtimeReload": dict(rotation_result.get("runtimeReload") or {}),
                 }
             )
         elif normalized_action == "enable_soft_shedding":
@@ -10189,7 +10106,7 @@ def _normalize_engine_name(raw_engine: str) -> str:
     normalized = normalized.strip("_")
     engine = TTS_ENGINE_ALIASES.get(normalized)
     if not engine:
-        raise ValueError("Invalid engine. Use KOKORO, GOOD, NEURAL2, or GEM.")
+        raise ValueError("Invalid engine. Use KOKORO, NEURAL2, or GEM.")
     return engine
 
 
@@ -11991,13 +11908,13 @@ def _capability_fallback(engine: str, health_payload: Optional[dict[str, Any]] =
     default_chunking: dict[str, Any]
     if engine == "KOKORO":
         default_chunking = {
-            "hi": {"hard_char_cap": 160, "target_char_cap": 130, "max_words_per_chunk": 30},
-            "default": {"hard_char_cap": 220, "target_char_cap": 180, "max_words_per_chunk": 45},
+            "hi": {"hard_char_cap": 200, "target_char_cap": 150, "max_words_per_chunk": 34},
+            "default": {"hard_char_cap": 180, "target_char_cap": 140, "max_words_per_chunk": 32},
         }
     else:
         default_chunking = {
-            "hi": {"hard_char_cap": 620, "target_char_cap": 420, "max_words_per_chunk": 80},
-            "default": {"hard_char_cap": 620, "target_char_cap": 420, "max_words_per_chunk": 80},
+            "hi": {"hard_char_cap": 360, "target_char_cap": 260, "max_words_per_chunk": 56},
+            "default": {"hard_char_cap": 360, "target_char_cap": 260, "max_words_per_chunk": 56},
         }
     return {
         "engine": engine,
@@ -12013,8 +11930,8 @@ def _capability_fallback(engine: str, health_payload: Optional[dict[str, Any]] =
         "emotionCount": (health_payload or {}).get("emotionCount"),
         "metadata": {
             "source": "fallback",
-            "maxWordsPerRequest": 5000,
-            "segmentationProfile": "quality-first",
+            "maxWordsPerRequest": 80 if engine == "KOKORO" else 5000,
+            "segmentationProfile": "latency-balanced",
             "chunking": default_chunking,
         },
     }
@@ -12199,8 +12116,10 @@ def _extract_meta_content(soup: BeautifulSoup, selectors: list[dict[str, str]]) 
 
 def _resolve_novel_import_hint(format_hint: str, content_type: str, filename: str) -> str:
     hint = (format_hint or "").strip().lower()
-    if hint in {"txt", "pdf", "image"}:
+    if hint in {"txt", "pdf", "image", "generic"}:
         return hint
+    if hint in {"file", "unknown", "binary"}:
+        return "generic"
 
     mime = (content_type or "").strip().lower()
     guessed, _ = mimetypes.guess_type(filename or "")
@@ -12212,13 +12131,34 @@ def _resolve_novel_import_hint(format_hint: str, content_type: str, filename: st
     if effective_mime.startswith("image/"):
         return "image"
     lower_name = (filename or "").strip().lower()
-    if lower_name.endswith(".txt"):
+    if lower_name.endswith(
+        (
+            ".txt",
+            ".md",
+            ".markdown",
+            ".json",
+            ".jsonl",
+            ".csv",
+            ".tsv",
+            ".xml",
+            ".yaml",
+            ".yml",
+            ".ini",
+            ".cfg",
+            ".log",
+            ".srt",
+            ".vtt",
+            ".rtf",
+            ".html",
+            ".htm",
+        )
+    ):
         return "txt"
     if lower_name.endswith(".pdf"):
         return "pdf"
-    if lower_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+    if lower_name.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif")):
         return "image"
-    return "unknown"
+    return "generic"
 
 
 def _get_local_ocr_engine() -> Any:
@@ -12369,6 +12309,39 @@ def _resolve_gemini_api_pools_file_path() -> Path:
     if candidate.exists():
         return candidate
     return (WORKSPACE_ROOT / hint_path).resolve()
+
+
+def _write_gemini_keys_to_file(path_hint: str | Path, keys: list[str]) -> Path:
+    target = _resolve_gemini_keys_file_path(str(path_hint or "").strip())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    safe_keys = [str(item or "").strip() for item in keys if str(item or "").strip()]
+    payload = "\n".join(safe_keys)
+    if payload:
+        payload = f"{payload}\n"
+    tmp_path = target.with_suffix(f"{target.suffix}.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(str(tmp_path), str(target))
+    return target
+
+
+def _rotate_gemini_key_order(keys: list[str], *, steps: int = 1) -> tuple[list[str], int]:
+    safe_keys = [str(item or "").strip() for item in keys if str(item or "").strip()]
+    size = len(safe_keys)
+    if size <= 1:
+        return list(safe_keys), 0
+    normalized_steps = max(1, int(steps or 1)) % size
+    if normalized_steps == 0:
+        normalized_steps = 1
+    return [*safe_keys[normalized_steps:], *safe_keys[:normalized_steps]], normalized_steps
+
+
+def _resolve_authoritative_gemini_free_pool_file_path(config: Optional[dict[str, Any]] = None) -> Path:
+    source_policy = dict((config or {}).get("sourcePolicy") or {})
+    path_hint = (
+        str(source_policy.get("freePoolFilePath") or "").strip()
+        or str(os.getenv("GEMINI_API_KEYS_FILE") or GEMINI_API_KEYS_FILE).strip()
+    )
+    return _resolve_gemini_keys_file_path(path_hint)
 
 
 def _resolve_vertex_service_account_store_path(path_hint: str) -> Path:
@@ -12767,6 +12740,96 @@ def _save_gemini_api_pools(config: dict[str, Any]) -> dict[str, Any]:
     return saved
 
 
+def _rotate_gemini_free_pool_once(*, steps: int = 1) -> dict[str, Any]:
+    global _GEMINI_POOLS_CACHE, _GEMINI_POOLS_META
+
+    current_config, current_meta = _load_gemini_api_pools(force=True)
+    source_policy = dict(current_config.get("sourcePolicy") or {})
+    provider = str(source_policy.get("provider") or SOURCE_POLICY_PROVIDER_GEMINI_API).strip().lower()
+    if provider == SOURCE_POLICY_PROVIDER_VERTEX:
+        raise RuntimeError("Gemini pool rotation is not supported while Vertex mode is active.")
+
+    pools = current_config.get("pools") if isinstance(current_config.get("pools"), dict) else {}
+    current_free_keys = [str(item or "").strip() for item in list((pools.get("free") or {}).get("keys") or []) if str(item or "").strip()]
+    if len(current_free_keys) < 2:
+        raise RuntimeError("Gemini free pool must contain at least two keys to rotate.")
+
+    authoritative_mode = str(source_policy.get("freePoolMode") or "").strip().lower() == "api_file_authoritative"
+    free_pool_locked = bool(source_policy.get("freePoolLocked"))
+
+    storage_mode = "config_managed"
+    before_keys = list(current_free_keys)
+    rotated_keys: list[str] = []
+    applied_steps = 0
+    updated_config: dict[str, Any]
+    updated_meta: dict[str, Any]
+    target_path = _resolve_gemini_api_pools_file_path()
+
+    if authoritative_mode and free_pool_locked:
+        storage_mode = "api_file_authoritative"
+        target_path = _resolve_authoritative_gemini_free_pool_file_path(current_config)
+        source_keys = _read_gemini_keys_from_file(str(target_path))
+        if len(source_keys) >= 2:
+            before_keys = list(source_keys)
+        rotated_keys, applied_steps = _rotate_gemini_key_order(before_keys, steps=steps)
+        _write_gemini_keys_to_file(target_path, rotated_keys)
+        with _GEMINI_POOLS_LOCK:
+            _GEMINI_POOLS_CACHE = None
+            _GEMINI_POOLS_META = {}
+        updated_config, updated_meta = _load_gemini_api_pools(force=True)
+    else:
+        rotated_keys, applied_steps = _rotate_gemini_key_order(before_keys, steps=steps)
+        next_config = normalize_gemini_pool_config(current_config)
+        next_pools = next_config.get("pools") if isinstance(next_config.get("pools"), dict) else {}
+        next_pools.setdefault("free", {"keys": []})
+        free_row = dict(next_pools.get("free") or {})
+        free_row["keys"] = list(rotated_keys)
+        next_pools["free"] = free_row
+        next_config["pools"] = next_pools
+        updated_config = _save_gemini_api_pools(next_config)
+        updated_meta = dict(_GEMINI_POOLS_META)
+
+    effective_pool = flatten_pool_keys(updated_config)
+    if effective_pool:
+        BACKEND_GEMINI_ALLOCATOR.reset_rotation(next_index=0)
+        BACKEND_GEMINI_ALLOCATOR.ensure_keys(effective_pool)
+
+    backend_snapshot = _backend_gemini_pool_snapshot()
+    runtime_reload = _runtime_gemini_pool_reload()
+    runtime_snapshot = _runtime_gemini_pool_snapshot()
+    updated_public = _sanitize_gemini_pool_config_for_response(updated_config)
+
+    before_head, before_meta = _mask_gemini_key_for_response(before_keys[0] if before_keys else "")
+    after_head, after_meta = _mask_gemini_key_for_response(rotated_keys[0] if rotated_keys else "")
+
+    return {
+        "ok": bool(backend_snapshot.get("ok")) and bool(runtime_reload.get("ok")),
+        "detail": "Gemini free pool rotated and reloaded.",
+        "warnings": list((updated_meta or {}).get("warnings") or []),
+        "rotation": {
+            "storageMode": storage_mode,
+            "stepsRequested": max(1, int(steps or 1)),
+            "stepsApplied": int(applied_steps),
+            "keyCount": len(rotated_keys),
+            "persistedPath": str(target_path),
+            "beforeHead": {
+                "placeholder": before_head,
+                "fingerprint": str(before_meta.get("fingerprint") or ""),
+                "masked": str(before_meta.get("masked") or ""),
+            },
+            "afterHead": {
+                "placeholder": after_head,
+                "fingerprint": str(after_meta.get("fingerprint") or ""),
+                "masked": str(after_meta.get("masked") or ""),
+            },
+        },
+        "config": updated_public,
+        "backend": backend_snapshot,
+        "runtimeReload": runtime_reload,
+        "runtime": runtime_snapshot,
+    }
+
+
 def _resolve_gemini_fallback_key_pool() -> list[str]:
     config, meta = _load_gemini_api_pools()
     source = str((meta or {}).get("source") or "").strip().lower()
@@ -12997,17 +13060,31 @@ def _extract_text_with_gemini_fallback(media_bytes: bytes, mime_type: str, langu
     retry_after_hint_ms = 0
     started_at_ms = int(time.time() * 1000)
     token_estimate = max(1, estimate_text_tokens(prompt) + estimate_text_tokens(encoded[:4096]))
+    route_models = BACKEND_GEMINI_ALLOCATOR.route_models("ocr")
+    preferred_models = [
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-3-flash",
+    ]
+    model_candidates_seed: list[str] = []
+    for model_name in [*preferred_models, *route_models]:
+        if model_name in route_models and model_name not in model_candidates_seed:
+            model_candidates_seed.append(model_name)
 
     while True:
         remaining_ms = max(0, BACKEND_GEMINI_ALLOCATOR_WAIT_TIMEOUT_MS - (int(time.time() * 1000) - started_at_ms))
         if remaining_ms <= 0:
             break
-        acquire = BACKEND_GEMINI_ALLOCATOR.acquire_for_task(
-            task="ocr",
+        model_candidates = [model_name for model_name in model_candidates_seed if model_name not in blocked_models]
+        if not model_candidates:
+            retry_after_hint_ms = max(retry_after_hint_ms, 1000)
+            last_error = "allocator_models_exhausted"
+            break
+        acquire = BACKEND_GEMINI_ALLOCATOR.acquire_for_models(
+            model_candidates=model_candidates,
             key_pool=key_pool,
             requested_tokens=token_estimate,
             blocked_keys=blocked_keys,
-            blocked_models=blocked_models,
             wait_timeout_ms=remaining_ms,
         )
         lease = acquire.lease
@@ -13232,8 +13309,8 @@ async def extract_novel_import_text(
     filename = _safe_upload_name(file.filename, "novel_input")
     content_type = str(file.content_type or "").strip().lower()
     hint = _resolve_novel_import_hint(format_hint, content_type, filename)
-    if hint not in {"txt", "pdf", "image"}:
-        raise HTTPException(status_code=400, detail="Unsupported file type. Use TXT, PDF, or image.")
+    if hint not in {"txt", "pdf", "image", "generic"}:
+        raise HTTPException(status_code=400, detail="Unsupported file type.")
 
     payload = await file.read()
     if not payload:
@@ -13289,19 +13366,56 @@ async def extract_novel_import_text(
                     detail=f"PDF extraction failed and AI fallback failed: {fallback_exc}",
                 ) from fallback_exc
     else:
-        mime_type = content_type or mimetypes.guess_type(filename)[0] or "image/png"
-        try:
-            raw_text = _extract_text_with_local_ocr(payload)
-            warnings.append("image_local_ocr_used")
-            mode = "image_ai"
-        except Exception as local_exc:
-            warnings.append(f"image_local_ocr_failed:{local_exc}")
+        mime_type = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        lower_name = filename.lower()
+        if hint == "image":
             try:
-                raw_text = _extract_text_with_gemini_fallback(payload, mime_type, language_hint, "image")
-                used_ai_fallback = True
+                raw_text = _extract_text_with_local_ocr(payload)
+                warnings.append("image_local_ocr_used")
                 mode = "image_ai"
+            except Exception as local_exc:
+                warnings.append(f"image_local_ocr_failed:{local_exc}")
+                try:
+                    raw_text = _extract_text_with_gemini_fallback(payload, mime_type, language_hint, "image")
+                    used_ai_fallback = True
+                    mode = "image_ai"
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail=f"Image extraction failed: {exc}") from exc
+        elif mime_type.startswith("text/") or lower_name.endswith(
+            (
+                ".txt",
+                ".md",
+                ".markdown",
+                ".json",
+                ".jsonl",
+                ".csv",
+                ".tsv",
+                ".xml",
+                ".yaml",
+                ".yml",
+                ".ini",
+                ".cfg",
+                ".log",
+                ".srt",
+                ".vtt",
+                ".rtf",
+                ".html",
+                ".htm",
+            )
+        ):
+            mode = "generic_text"
+            try:
+                raw_text = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                raw_text = payload.decode("utf-8", errors="replace")
+                warnings.append("generic_text_decode_replaced_invalid_bytes")
+        else:
+            try:
+                raw_text = _extract_text_with_gemini_fallback(payload, mime_type, language_hint, "file")
+                used_ai_fallback = True
+                mode = "generic_ai"
             except Exception as exc:
-                raise HTTPException(status_code=422, detail=f"Image extraction failed: {exc}") from exc
+                raise HTTPException(status_code=422, detail=f"File extraction failed: {exc}") from exc
 
     normalized_text = _normalize_import_text(raw_text)
     if not normalized_text:
@@ -13381,6 +13495,9 @@ class ReaderSessionCreateRequest(BaseModel):
     pageViewMode: Optional[str] = None
     ttsLanguageMode: Optional[str] = None
     multiSpeakerEnabled: Optional[bool] = None
+    voiceMode: Optional[str] = None
+    narratorVoiceId: Optional[str] = None
+    audioEngine: Optional[str] = None
     forceNew: bool = False
 
 
@@ -13389,6 +13506,10 @@ class ReaderSessionProgressRequest(BaseModel):
     currentPanelIndex: Optional[int] = None
     targetLanguage: Optional[str] = None
     pageViewMode: Optional[str] = None
+    audioEngine: Optional[str] = None
+    activeItemIndex: Optional[int] = None
+    activeUnitId: Optional[str] = None
+    viewportAnchor: Optional[str] = None
 
 
 class ReaderSessionSavepointRequest(BaseModel):
@@ -13400,7 +13521,12 @@ class ReaderSessionSavepointRequest(BaseModel):
     pageViewMode: Optional[str] = None
     ttsLanguageMode: Optional[str] = None
     multiSpeakerEnabled: Optional[bool] = None
+    voiceMode: Optional[str] = None
+    narratorVoiceId: Optional[str] = None
+    unitOverrides: Optional[dict[str, str]] = None
     musicTrackId: Optional[str] = None
+    audioEngine: Optional[str] = None
+    restoreState: Optional[dict[str, Any]] = None
 
 
 def _reader_safe_id(value: str, fallback: str) -> str:
@@ -13526,6 +13652,54 @@ def _reader_normalize_multi_speaker_enabled(raw_value: object, *, default: bool 
     return bool(default)
 
 
+def _reader_normalize_voice_mode(raw_value: object, *, default: str = "multi") -> str:
+    token = str(raw_value or "").strip().lower().replace("-", "_")
+    if token in {"single", "single_speaker"}:
+        return "single"
+    if token in {"multi", "multi_speaker"}:
+        return "multi"
+    fallback = str(default or "multi").strip().lower().replace("-", "_")
+    return "single" if fallback in {"single", "single_speaker"} else "multi"
+
+
+def _reader_normalize_audio_engine(raw_value: object, *, default: str = "tts_hd") -> str:
+    token = str(raw_value or "").strip().lower().replace("-", "_")
+    if token in {"native", "native_audio", "native_audio_dialog", "dialog"}:
+        return "native_audio_dialog"
+    if token in {"tts", "tts_hd"}:
+        return "tts_hd"
+    fallback = str(default or "tts_hd").strip().lower().replace("-", "_")
+    return "native_audio_dialog" if fallback in {"native", "native_audio", "native_audio_dialog", "dialog"} else "tts_hd"
+
+
+def _reader_normalize_audio_engine_status(raw_value: object, *, default: str = "active") -> str:
+    token = str(raw_value or "").strip().lower().replace("-", "_")
+    if token in {"active", "fallback_to_tts", "unavailable"}:
+        return token
+    return str(default or "active").strip().lower().replace("-", "_") or "active"
+
+
+def _reader_build_restore_state(
+    raw_value: object,
+    *,
+    active_item_index: int = 0,
+    active_unit_id: str = "",
+    viewport_anchor: str = "",
+) -> dict[str, Any]:
+    payload = dict(raw_value or {}) if isinstance(raw_value, dict) else {}
+    unit_id = str(payload.get("activeUnitId") or active_unit_id or "").strip()
+    anchor = str(payload.get("viewportAnchor") or viewport_anchor or "").strip()
+    updated_at = str(payload.get("updatedAt") or "").strip() or _safe_now_iso()
+    next_active_item_index = max(0, int(payload.get("activeItemIndex") or active_item_index or 0))
+    out = {
+        "activeItemIndex": next_active_item_index,
+        "activeUnitId": unit_id,
+        "viewportAnchor": anchor,
+        "updatedAt": updated_at,
+    }
+    return out
+
+
 def _reader_normalize_effective_multi_speaker_mode(raw_value: object) -> str:
     token = str(raw_value or "").strip().lower()
     if token in {"studio_pair_groups", "line_map", "single"}:
@@ -13644,7 +13818,7 @@ def _reader_translation_set(
 
 
 def _reader_unit_source_text(unit: dict[str, Any]) -> str:
-    return str(unit.get("sourceText") or unit.get("text") or "").strip()
+    return str(unit.get("overrideText") or unit.get("sourceText") or unit.get("text") or "").strip()
 
 
 def _reader_unit_id(unit: dict[str, Any], *, content_kind: str) -> str:
@@ -13663,6 +13837,106 @@ def _reader_estimated_read_ms(text: object, *, content_kind: str = "book") -> in
     words_per_minute = 180 if normalize_reader_content_kind(content_kind) == "book" else 135
     estimated = int((words / max(1, words_per_minute)) * 60_000)
     return max(1800, min(45_000, estimated))
+
+
+def _reader_emotion_pacing_multiplier(emotion: object) -> float:
+    token = str(emotion or "").strip().lower()
+    if token in {"sad", "fear", "tense", "suspense", "shocked", "crying"}:
+        return 1.24
+    if token in {"angry", "shouting", "excited", "urgent"}:
+        return 0.9
+    if token in {"romantic", "calm", "serene"}:
+        return 1.14
+    return 1.0
+
+
+def _reader_unit_pacing_meta(unit: dict[str, Any], *, content_kind: str) -> dict[str, Any]:
+    source_text = _reader_unit_source_text(unit)
+    base_ms = int(unit.get("estimatedReadMs") or _reader_estimated_read_ms(source_text, content_kind=content_kind))
+    emotion_multiplier = _reader_emotion_pacing_multiplier(unit.get("emotion"))
+    emotion_aware_ms = max(1600, min(60_000, int(round(base_ms * emotion_multiplier))))
+    return {
+        "baseReadMs": base_ms,
+        "emotionAwareReadMs": emotion_aware_ms,
+        "emotionMultiplier": round(float(emotion_multiplier), 3),
+        "emotion": str(unit.get("emotion") or "").strip(),
+    }
+
+
+def _reader_collect_unit_overrides(session: dict[str, Any]) -> dict[str, str]:
+    safe_session = dict(session or {})
+    content_kind = normalize_reader_content_kind(safe_session.get("contentKind"))
+    unit_key = "panels" if content_kind == "comic" else "windows"
+    unit_rows = [dict(item) for item in list(safe_session.get(unit_key) or []) if isinstance(item, dict)]
+    out: dict[str, str] = {}
+    for unit in unit_rows:
+        override_text = str(unit.get("overrideText") or "").strip()
+        if not override_text:
+            continue
+        out[_reader_unit_id(unit, content_kind=content_kind)] = override_text
+    return out
+
+
+def _reader_apply_unit_overrides(session: dict[str, Any], unit_overrides: dict[str, str]) -> tuple[dict[str, Any], bool]:
+    safe_session = dict(session or {})
+    if not isinstance(unit_overrides, dict):
+        return safe_session, False
+    content_kind = normalize_reader_content_kind(safe_session.get("contentKind"))
+    unit_key = "panels" if content_kind == "comic" else "windows"
+    units = [dict(item) for item in list(safe_session.get(unit_key) or []) if isinstance(item, dict)]
+    if not units:
+        return safe_session, False
+
+    normalized_overrides: dict[str, str] = {}
+    for key, value in unit_overrides.items():
+        unit_id = str(key or "").strip()
+        if not unit_id:
+            continue
+        normalized_overrides[unit_id] = collapse_whitespace(value)
+
+    changed = False
+    now_iso = _safe_now_iso()
+    for index, unit in enumerate(units):
+        unit_id = _reader_unit_id(unit, content_kind=content_kind)
+        if unit_id not in normalized_overrides:
+            continue
+        next_text = str(normalized_overrides.get(unit_id) or "").strip()
+        current_text = str(unit.get("overrideText") or "").strip()
+        if next_text == current_text:
+            continue
+        changed = True
+        if next_text:
+            if not str(unit.get("rawSourceText") or "").strip():
+                unit["rawSourceText"] = str(unit.get("sourceText") or unit.get("text") or "").strip()
+            unit["overrideText"] = next_text
+            unit["textOverrideStatus"] = "edited"
+            unit["overrideUpdatedAt"] = now_iso
+            unit["sourceText"] = next_text
+            unit["text"] = next_text
+            unit["translationStatus"] = "pending"
+            unit.pop("translatedText", None)
+            unit.pop("translatedLanguage", None)
+            if content_kind == "comic":
+                unit["emotion"] = guess_panel_emotion(next_text)
+                unit["sfx"] = guess_panel_sfx(next_text)
+        else:
+            unit.pop("overrideText", None)
+            unit["textOverrideStatus"] = "none"
+            unit.pop("overrideUpdatedAt", None)
+            raw_source_text = str(unit.get("rawSourceText") or "").strip()
+            if raw_source_text:
+                unit["sourceText"] = raw_source_text
+                unit["text"] = raw_source_text
+            unit["translationStatus"] = "pending"
+            unit.pop("translatedText", None)
+            unit.pop("translatedLanguage", None)
+        updated_source = _reader_unit_source_text(unit)
+        unit["estimatedReadMs"] = int(_reader_estimated_read_ms(updated_source, content_kind=content_kind))
+        units[index] = unit
+
+    if changed:
+        safe_session[unit_key] = units
+    return safe_session, changed
 
 
 def _reader_effective_tts_language_mode(session: dict[str, Any]) -> str:
@@ -13774,6 +14048,9 @@ def _reader_reset_audio_schedule(session: dict[str, Any]) -> dict[str, Any]:
         safe_item = dict(item)
         safe_item.pop("job", None)
         safe_item["jobId"] = ""
+        safe_item.pop("fallbackFromNativeAudio", None)
+        safe_item.pop("fallbackFromJobId", None)
+        safe_item["audioEngine"] = ""
         if int(safe_item.get("endChar") or 0) <= consumed_chars:
             safe_item["status"] = "played"
             safe_item["purged"] = True
@@ -13788,6 +14065,9 @@ def _reader_reset_audio_schedule(session: dict[str, Any]) -> dict[str, Any]:
         safe_item = dict(item)
         safe_item.pop("audioJob", None)
         safe_item["audioJobId"] = ""
+        safe_item.pop("fallbackFromNativeAudio", None)
+        safe_item.pop("fallbackFromJobId", None)
+        safe_item["audioEngine"] = ""
         if int(safe_item.get("index") or 0) < current_panel_index:
             safe_item["audioStatus"] = "played"
             safe_item["purged"] = True
@@ -14458,319 +14738,219 @@ def _reader_search_cache_key(surface: str, region_id: str, search_query: str = "
     return f"{str(surface or '').strip().lower()}:{str(region_id or '').strip().lower()}:{safe_search}"
 
 
-def _reader_fetch_openlibrary_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
-    region = reader_region(region_id)
-    language_code = str(region.get("locale") or "en").strip() or "en"
+_READER_ATOM_NS = {
+    "atom": "http://www.w3.org/2005/Atom",
+    "media": "http://search.yahoo.com/mrss/",
+}
+_READER_ASYNC_REMOTE_COMIC_PROVIDERS = {"pepper_carrot"}
+
+
+def _reader_parse_xml_entries(payload: str) -> list[ET.Element]:
+    try:
+        root = ET.fromstring(str(payload or ""))
+    except ET.ParseError:
+        return []
+    return list(root.findall("atom:entry", _READER_ATOM_NS))
+
+
+def _reader_fetch_project_gutenberg_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
+    safe_region_id = str(reader_region(region_id).get("id") or "english")
+    if safe_region_id != "english":
+        return []
     safe_search = _reader_search_term(search_query)
-    params: dict[str, Any] = {
-        "language": language_code,
-        "has_fulltext": "true",
-        "public_scan": "true",
-        "limit": "8",
-    }
-    if safe_search:
-        params["q"] = safe_search
     try:
         response = requests.get(
-            "https://openlibrary.org/search.json",
-            params=params,
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
+            "https://www.gutenberg.org/ebooks/search.opds/",
+            params={"query": safe_search},
+            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/atom+xml,application/xml,text/xml"},
             timeout=(4, 12),
         )
         response.raise_for_status()
-        docs = list((response.json() or {}).get("docs") or [])
     except Exception:
         return []
     out: list[dict[str, Any]] = []
-    for item in docs:
-        if not isinstance(item, dict):
+    for entry in _reader_parse_xml_entries(response.text):
+        ebook_ref = str(entry.findtext("atom:id", default="", namespaces=_READER_ATOM_NS) or "").strip()
+        match = re.search(r"/ebooks/(\d+)(?:\.opds)?$", ebook_ref)
+        if not match:
             continue
-        normalized = normalize_openlibrary_item(item, region_id=region_id)
-        if normalized:
-            out.append(normalized)
-    return out
-
-
-def _reader_fetch_internet_archive_catalog(region_id: str, *, content_kind: str, search_query: str = "") -> list[dict[str, Any]]:
-    region = reader_region(region_id)
-    language_code = str(region.get("locale") or "en").strip() or "en"
-    mediatype_clause = "image" if normalize_reader_content_kind(content_kind) == "comic" else "texts"
-    safe_search = _reader_search_term(search_query).replace('"', "")
-    ia_query = f"mediatype:({mediatype_clause}) AND language:({language_code})"
-    if safe_search:
-        ia_query = f'{ia_query} AND (title:("{safe_search}") OR description:("{safe_search}"))'
-    try:
-        response = requests.get(
-            "https://archive.org/advancedsearch.php",
-            params={
-                "q": ia_query,
-                "fl[]": ["identifier", "title", "creator", "language", "licenseurl", "rights", "mediatype", "description"],
-                "rows": "8",
-                "page": "1",
-                "output": "json",
-            },
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
-            timeout=(4, 12),
-        )
-        response.raise_for_status()
-        docs = list(((response.json() or {}).get("response") or {}).get("docs") or [])
-    except Exception:
-        return []
-    out: list[dict[str, Any]] = []
-    for item in docs:
-        if not isinstance(item, dict):
+        ebook_id = str(match.group(1) or "").strip()
+        title = collapse_whitespace(entry.findtext("atom:title", default="", namespaces=_READER_ATOM_NS))
+        if not title:
             continue
-        normalized = normalize_internet_archive_item(
-            {
-                **item,
-                "archiveTxtUrl": "",
-            },
-            region_id=region_id,
-        )
-        if not normalized:
-            continue
-        if normalize_reader_content_kind(normalized.get("contentKind")) != normalize_reader_content_kind(content_kind):
-            continue
-        out.append(normalized)
-    return out
-
-
-def _reader_mediawiki_source_url(region_id: str) -> str:
-    region = reader_region(region_id)
-    locale = str(region.get("locale") or "en").strip().lower() or "en"
-    return f"https://{locale}.wikisource.org"
-
-
-def _reader_fetch_mediawiki_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
-    base_url = _reader_mediawiki_source_url(region_id).rstrip("/")
-    safe_search = _reader_search_term(search_query)
-    params = {
-        "action": "query",
-        "prop": "info|extracts",
-        "inprop": "url",
-        "exintro": "1",
-        "explaintext": "1",
-        "format": "json",
-    }
-    if safe_search:
-        params.update(
-            {
-                "generator": "search",
-                "gsrnamespace": "0",
-                "gsrlimit": "6",
-                "gsrsearch": safe_search,
-            }
-        )
-    else:
-        params.update(
-            {
-                "generator": "random",
-                "grnnamespace": "0",
-                "grnlimit": "6",
-            }
-        )
-    try:
-        response = requests.get(
-            f"{base_url}/w/api.php",
-            params=params,
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
-            timeout=(4, 12),
-        )
-        response.raise_for_status()
-        pages = dict((response.json() or {}).get("query") or {}).get("pages") or {}
-    except Exception:
-        return []
-    out: list[dict[str, Any]] = []
-    for item in pages.values():
-        if not isinstance(item, dict):
-            continue
-        normalized = normalize_mediawiki_item(item, region_id=region_id, source_url=base_url)
-        if normalized:
-            out.append(normalized)
-    return out
-
-
-def _reader_mangadex_languages(region_id: str) -> list[str]:
-    primary = str(reader_region(region_id).get("locale") or "en").strip().lower() or "en"
-    languages = [primary]
-    if primary != "en":
-        languages.append("en")
-    return languages
-
-
-def _reader_mangadex_text(value: object, *preferred_keys: str) -> str:
-    if isinstance(value, dict):
-        safe_dict = {str(key): str(text).strip() for key, text in value.items() if str(text or "").strip()}
-        for key in preferred_keys:
-            text = safe_dict.get(key)
-            if text:
-                return text
-        for text in safe_dict.values():
-            if text:
-                return text
-    return str(value or "").strip()
-
-
-def _reader_fetch_mangadex_first_internal_chapter(manga_id: str, translated_languages: list[str]) -> Optional[dict[str, Any]]:
-    safe_manga_id = str(manga_id or "").strip()
-    if not safe_manga_id:
-        return None
-    params: list[tuple[str, str]] = [
-        ("limit", "12"),
-        ("offset", "0"),
-        ("order[volume]", "asc"),
-        ("order[chapter]", "asc"),
-        ("order[createdAt]", "asc"),
-    ]
-    for language in translated_languages:
-        if str(language or "").strip():
-            params.append(("translatedLanguage[]", str(language).strip()))
-    try:
-        response = requests.get(
-            f"https://api.mangadex.org/manga/{quote(safe_manga_id)}/feed",
-            params=params,
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
-            timeout=(4, 12),
-        )
-        response.raise_for_status()
-        chapters = list((response.json() or {}).get("data") or [])
-    except Exception:
-        return None
-    for chapter in chapters:
-        if not isinstance(chapter, dict):
-            continue
-        attributes = dict(chapter.get("attributes") or {})
-        if str(attributes.get("externalUrl") or "").strip():
-            continue
-        if int(attributes.get("pages") or 0) <= 0:
-            continue
-        return chapter
-    return None
-
-
-def _reader_fetch_mangadex_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
-    translated_languages = _reader_mangadex_languages(region_id)
-    safe_search = _reader_search_term(search_query)
-
-    def fetch_for_languages(language_codes: list[str]) -> list[dict[str, Any]]:
-        params: list[tuple[str, str]] = [
-            ("limit", "8"),
-            ("offset", "0"),
-            ("includes[]", "cover_art"),
-            ("includes[]", "author"),
-            ("includes[]", "artist"),
-            ("contentRating[]", "safe"),
-            ("contentRating[]", "suggestive"),
-            ("hasAvailableChapters", "true"),
+        author_names = [
+            collapse_whitespace(author.findtext("atom:name", default="", namespaces=_READER_ATOM_NS))
+            for author in entry.findall("atom:author", _READER_ATOM_NS)
+            if collapse_whitespace(author.findtext("atom:name", default="", namespaces=_READER_ATOM_NS))
         ]
-        if safe_search:
-            params.append(("title", safe_search))
-        else:
-            params.append(("order[followedCount]", "desc"))
-            params.append(("order[rating]", "desc"))
-        for language_code in language_codes:
-            if str(language_code or "").strip():
-                params.append(("availableTranslatedLanguage[]", str(language_code).strip()))
-        try:
-            response = requests.get(
-                "https://api.mangadex.org/manga",
-                params=params,
-                headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
-                timeout=(4, 12),
+        author = ", ".join(author_names) or collapse_whitespace(entry.findtext("atom:content", default="", namespaces=_READER_ATOM_NS)) or "Project Gutenberg"
+        updated_at = collapse_whitespace(entry.findtext("atom:updated", default="", namespaces=_READER_ATOM_NS))
+        out.append(
+            normalize_reader_catalog_item(
+                {
+                    "id": f"project_gutenberg_{ebook_id}",
+                    "title": title,
+                    "author": author,
+                    "regionId": safe_region_id,
+                    "contentKind": "book",
+                    "provider": "project_gutenberg",
+                    "license": "Public domain in the United States; Project Gutenberg permission terms apply",
+                    "sourceUrl": f"https://www.gutenberg.org/ebooks/{ebook_id}",
+                    "contentUrl": f"https://www.gutenberg.org/ebooks/{ebook_id}.txt.utf-8",
+                    "summary": "Public-domain ebook sourced from Project Gutenberg.",
+                    "supportsReadHere": True,
+                    "collectionLabel": "Project Gutenberg",
+                    "updatedAt": updated_at,
+                    "sourceMeta": {"ebookId": ebook_id, "rightsTerritory": "us"},
+                }
             )
-            response.raise_for_status()
-            mangas = list((response.json() or {}).get("data") or [])
-        except Exception:
-            return []
-        out: list[dict[str, Any]] = []
-        for manga in mangas:
-            if not isinstance(manga, dict):
-                continue
-            manga_id = str(manga.get("id") or "").strip()
-            attributes = dict(manga.get("attributes") or {})
-            if not manga_id:
-                continue
-            first_chapter = _reader_fetch_mangadex_first_internal_chapter(manga_id, language_codes)
-            if not first_chapter:
-                continue
-            chapter_attributes = dict(first_chapter.get("attributes") or {})
-            relationships = [dict(item) for item in list(manga.get("relationships") or []) if isinstance(item, dict)]
-            cover_file_name = ""
-            creators: list[str] = []
-            for relation in relationships:
-                relation_type = str(relation.get("type") or "").strip()
-                relation_attributes = dict(relation.get("attributes") or {})
-                if relation_type == "cover_art" and not cover_file_name:
-                    cover_file_name = str(relation_attributes.get("fileName") or "").strip()
-                elif relation_type in {"author", "artist"}:
-                    creator_name = str(relation_attributes.get("name") or "").strip()
-                    if creator_name and creator_name not in creators:
-                        creators.append(creator_name)
-            title = _reader_mangadex_text(attributes.get("title"), *language_codes, "en") or "Untitled Manga"
-            summary = collapse_whitespace(_reader_mangadex_text(attributes.get("description"), *language_codes, "en"))
-            original_language = normalize_catalog_language(attributes.get("originalLanguage"))
-            chapter_language = normalize_catalog_language(chapter_attributes.get("translatedLanguage"))
-            if original_language == "ko" or chapter_language == "ko":
-                reading_mode_default = "vertical_strip"
-            elif original_language == "ja" or chapter_language == "ja":
-                reading_mode_default = "rtl_paged"
-            else:
-                reading_mode_default = _reader_infer_reading_mode(
-                    content_kind="comic",
-                    title=title,
-                    region_id=region_id,
-                    provider="mangadex",
-                    source_url=f"https://mangadex.org/title/{manga_id}",
-                )
-            chapter_number = str(chapter_attributes.get("chapter") or "").strip()
-            chapter_title = str(chapter_attributes.get("title") or "").strip()
-            chapter_label = " ".join([token for token in [f"Ch. {chapter_number}" if chapter_number else "", chapter_title] if token]).strip()
-            updated_at = str(chapter_attributes.get("updatedAt") or attributes.get("updatedAt") or "").strip()
-            created_at = str(chapter_attributes.get("publishAt") or attributes.get("createdAt") or updated_at).strip()
-            out.append(
-                normalize_reader_catalog_item(
-                    {
-                        "id": f"mangadex_{manga_id}",
-                        "title": title,
-                        "author": ", ".join(creators[:2]) or "MangaDex",
-                        "regionId": region_id,
-                        "contentKind": "comic",
-                        "provider": "mangadex",
-                        "license": "Read via MangaDex source terms",
-                        "sourceUrl": f"https://mangadex.org/title/{manga_id}",
-                        "contentUrl": f"https://mangadex.org/chapter/{str(first_chapter.get('id') or '').strip()}",
-                        "summary": summary or f"Playable Reader chapter from MangaDex{f' ({chapter_label})' if chapter_label else ''}.",
-                        "coverUrl": f"https://uploads.mangadex.org/covers/{manga_id}/{cover_file_name}" if cover_file_name else "",
-                        "supportsReadHere": True,
-                        "direction": _reader_reading_mode_to_direction(reading_mode_default, content_kind="comic"),
-                        "readingModeDefault": reading_mode_default,
-                        "collectionLabel": "MangaDex Live",
-                        "createdAt": created_at,
-                        "updatedAt": updated_at,
-                        "stats": {
-                            "pageCount": int(chapter_attributes.get("pages") or 0),
-                            "totalPanels": int(chapter_attributes.get("pages") or 0),
-                        },
-                        "sourceMeta": {
-                            "mangaId": manga_id,
-                            "chapterId": str(first_chapter.get("id") or "").strip(),
-                            "chapterLabel": chapter_label,
-                            "chapterNumber": chapter_number,
-                            "chapterTitle": chapter_title,
-                            "pageCount": int(chapter_attributes.get("pages") or 0),
-                            "translatedLanguage": chapter_language,
-                            "originalLanguage": original_language,
-                            "searchTerm": safe_search,
-                        },
-                    }
-                )
-            )
-        return out
+        )
+        if len(out) >= 8:
+            break
+    return out
 
-    items = fetch_for_languages(translated_languages)
-    if items or translated_languages == ["en"]:
-        return items
-    return fetch_for_languages(["en"])
+
+def _reader_fetch_standard_ebooks_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
+    safe_region_id = str(reader_region(region_id).get("id") or "english")
+    if safe_region_id != "english":
+        return []
+    safe_search = _reader_search_term(search_query)
+    try:
+        response = requests.get(
+            "https://standardebooks.org/feeds/atom/all",
+            params={"query": safe_search, "per-page": "8", "page": "1"},
+            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/atom+xml,application/xml,text/xml"},
+            timeout=(4, 12),
+        )
+        response.raise_for_status()
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in _reader_parse_xml_entries(response.text):
+        title = collapse_whitespace(entry.findtext("atom:title", default="", namespaces=_READER_ATOM_NS))
+        book_url = collapse_whitespace(entry.findtext("atom:id", default="", namespaces=_READER_ATOM_NS))
+        if not title or not book_url:
+            continue
+        author_names = [
+            collapse_whitespace(author.findtext("atom:name", default="", namespaces=_READER_ATOM_NS))
+            for author in entry.findall("atom:author", _READER_ATOM_NS)
+            if collapse_whitespace(author.findtext("atom:name", default="", namespaces=_READER_ATOM_NS))
+        ]
+        content_url = ""
+        for link in entry.findall("atom:link", _READER_ATOM_NS):
+            href = str(link.attrib.get("href") or "").strip()
+            link_type = str(link.attrib.get("type") or "").strip().lower()
+            relation = str(link.attrib.get("rel") or "").strip().lower()
+            if not href:
+                continue
+            if not book_url and relation == "alternate":
+                book_url = href
+            if relation == "enclosure" and link_type == "application/xhtml+xml" and "/text/single-page" in href:
+                content_url = href
+        cover_url = ""
+        thumbnail = entry.find("media:thumbnail", _READER_ATOM_NS)
+        if thumbnail is not None:
+            cover_url = str(thumbnail.attrib.get("url") or "").strip()
+        rights = collapse_whitespace(entry.findtext("atom:rights", default="", namespaces=_READER_ATOM_NS))
+        summary = collapse_whitespace(entry.findtext("atom:summary", default="", namespaces=_READER_ATOM_NS))
+        created_at = collapse_whitespace(entry.findtext("atom:published", default="", namespaces=_READER_ATOM_NS))
+        updated_at = collapse_whitespace(entry.findtext("atom:updated", default="", namespaces=_READER_ATOM_NS))
+        item_key = re.sub(r"[^a-z0-9]+", "_", book_url.lower()).strip("_")
+        out.append(
+            normalize_reader_catalog_item(
+                {
+                    "id": f"standard_ebooks_{item_key}",
+                    "title": title,
+                    "author": ", ".join(author_names) or "Standard Ebooks",
+                    "regionId": safe_region_id,
+                    "contentKind": "book",
+                    "provider": "standard_ebooks",
+                    "license": rights or "Public domain in the United States; Standard Ebooks original content is CC0",
+                    "sourceUrl": book_url,
+                    "contentUrl": content_url,
+                    "summary": summary or "Polished public-domain ebook from Standard Ebooks.",
+                    "coverUrl": cover_url,
+                    "supportsReadHere": bool(content_url),
+                    "collectionLabel": "Standard Ebooks",
+                    "createdAt": created_at,
+                    "updatedAt": updated_at,
+                    "sourceMeta": {"rightsTerritory": "us", "singlePageUrl": content_url},
+                }
+            )
+        )
+    return out
+
+
+def _reader_pepper_carrot_cover_url(episode_url: str) -> str:
+    match = re.search(r"/webcomic/(ep\d+_[^/]+)\.html$", str(episode_url or "").strip(), flags=re.IGNORECASE)
+    if not match:
+        return ""
+    slug = str(match.group(1) or "").strip()
+    episode_number_match = re.search(r"ep(\d+)_", slug, flags=re.IGNORECASE)
+    if not episode_number_match:
+        return ""
+    episode_number = max(0, int(episode_number_match.group(1) or 0))
+    return (
+        f"https://www.peppercarrot.com/0_sources/{slug}/low-res/"
+        f"en_Pepper-and-Carrot_by-David-Revoy_E{episode_number:02d}P00.jpg"
+    )
+
+
+def _reader_fetch_pepper_carrot_catalog(region_id: str, *, search_query: str = "") -> list[dict[str, Any]]:
+    safe_region_id = str(reader_region(region_id).get("id") or "english")
+    safe_search = _reader_search_term(search_query).lower()
+    index_url = "https://www.peppercarrot.com/en/webcomics/peppercarrot.html"
+    try:
+        response = requests.get(
+            index_url,
+            headers={"User-Agent": _reader_public_user_agent(), "Accept": "text/html,application/xhtml+xml"},
+            timeout=(4, 12),
+        )
+        response.raise_for_status()
+    except Exception:
+        return []
+    soup = BeautifulSoup(response.text[:2_000_000], "html.parser")
+    out: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for link in soup.find_all("a", href=True):
+        episode_url = urljoin(index_url, str(link.get("href") or "").strip())
+        title = collapse_whitespace(" ".join(link.stripped_strings))
+        if (
+            not episode_url
+            or episode_url in seen_urls
+            or "/webcomic/" not in episode_url
+            or not episode_url.endswith(".html")
+            or not title.lower().startswith("episode ")
+        ):
+            continue
+        seen_urls.add(episode_url)
+        if safe_search and safe_search not in title.lower():
+            continue
+        out.append(
+            normalize_reader_catalog_item(
+                {
+                    "id": f"pepper_carrot_{re.sub(r'[^a-z0-9]+', '_', episode_url.lower()).strip('_')}",
+                    "title": title,
+                    "author": "David Revoy",
+                    "regionId": safe_region_id,
+                    "contentKind": "comic",
+                    "provider": "pepper_carrot",
+                    "license": "CC BY 4.0",
+                    "sourceUrl": episode_url,
+                    "contentUrl": episode_url,
+                    "summary": "Official Pepper&Carrot webcomic episode released for commercial reuse under CC BY 4.0.",
+                    "coverUrl": _reader_pepper_carrot_cover_url(episode_url),
+                    "supportsReadHere": True,
+                    "direction": "vertical-scroll",
+                    "readingModeDefault": "vertical_strip",
+                    "collectionLabel": "Pepper&Carrot",
+                    "sourceMeta": {"episodeUrl": episode_url},
+                }
+            )
+        )
+        if len(out) >= 8:
+            break
+    return out
 
 
 def _reader_merge_catalog_items(*sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -14790,6 +14970,8 @@ def _reader_merge_catalog_items(*sources: list[dict[str, Any]]) -> list[dict[str
 
 
 def _reader_catalog_items(region_id: str, *, surface: str, search_query: str = "") -> list[dict[str, Any]]:
+    if VF_READER_IMPORTS_ONLY:
+        return []
     safe_surface = normalize_reader_surface(surface)
     safe_region_id = str(reader_region(region_id).get("id") or "english")
     safe_search = _reader_search_term(search_query)
@@ -14799,20 +14981,21 @@ def _reader_catalog_items(region_id: str, *, surface: str, search_query: str = "
         return cached
     if safe_surface == "comics":
         items = _reader_merge_catalog_items(
-            _reader_fetch_mangadex_catalog(safe_region_id, search_query=safe_search),
-            _reader_fetch_internet_archive_catalog(safe_region_id, content_kind="comic", search_query=safe_search),
+            _reader_fetch_pepper_carrot_catalog(safe_region_id, search_query=safe_search),
+            fallback_catalog_items(safe_region_id, content_kind="comic") if not safe_search else [],
         )
         return _reader_catalog_cache_set(cache_key, items)
     items = _reader_merge_catalog_items(
-        _reader_fetch_openlibrary_catalog(safe_region_id, search_query=safe_search),
-        _reader_fetch_mediawiki_catalog(safe_region_id, search_query=safe_search),
-        _reader_fetch_internet_archive_catalog(safe_region_id, content_kind="book", search_query=safe_search),
+        _reader_fetch_standard_ebooks_catalog(safe_region_id, search_query=safe_search),
+        _reader_fetch_project_gutenberg_catalog(safe_region_id, search_query=safe_search),
         fallback_catalog_items(safe_region_id, content_kind="book") if not safe_search else [],
     )
     return _reader_catalog_cache_set(cache_key, items)
 
 
 def _reader_catalog_lookup(item_id: str) -> Optional[dict[str, Any]]:
+    if VF_READER_IMPORTS_ONLY:
+        return None
     safe_item_id = str(item_id or "").strip()
     if not safe_item_id:
         return None
@@ -14833,22 +15016,159 @@ def _reader_catalog_lookup(item_id: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _reader_assert_page_row_budget(current_count: int, incoming: int = 1) -> None:
+    next_count = max(0, int(current_count or 0)) + max(0, int(incoming or 0))
+    if next_count > VF_READER_UPLOAD_MAX_PAGE_ROWS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Reader upload exceeds page limit ({VF_READER_UPLOAD_MAX_PAGE_ROWS}). "
+                "Split the upload into smaller batches."
+            ),
+        )
+
+
+def _reader_assert_ocr_budget(ocr_started_at_sec: float, ocr_images_used: int) -> None:
+    used = max(0, int(ocr_images_used or 0))
+    if used >= VF_READER_UPLOAD_MAX_OCR_IMAGES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Reader upload exceeds OCR image budget ({VF_READER_UPLOAD_MAX_OCR_IMAGES}). "
+                "Upload fewer pages per request."
+            ),
+        )
+    elapsed_sec = max(0.0, float(time.monotonic() - float(ocr_started_at_sec)))
+    if elapsed_sec > VF_READER_UPLOAD_MAX_OCR_SECONDS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Reader upload exceeded OCR time budget ({VF_READER_UPLOAD_MAX_OCR_SECONDS:.0f}s). "
+                "Upload a smaller document."
+            ),
+        )
+
+
+def _reader_iter_archive_image_payloads(payload: bytes) -> list[tuple[str, bytes]]:
+    safe_payload = bytes(payload or b"")
+    if not safe_payload:
+        return []
+    image_suffixes = (".png", ".jpg", ".jpeg", ".webp")
+    try:
+        with zipfile.ZipFile(BytesIO(safe_payload), "r") as archive:
+            image_infos = [
+                info
+                for info in archive.infolist()
+                if not info.is_dir() and str(info.filename or "").lower().endswith(image_suffixes)
+            ]
+            if len(image_infos) > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Comic archive has too many image entries ({len(image_infos)} > "
+                        f"{VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES})."
+                    ),
+                )
+            image_infos.sort(key=lambda item: str(item.filename or "").lower())
+            total_decompressed = 0
+            results: list[tuple[str, bytes]] = []
+            for info in image_infos:
+                entry_name = str(info.filename or "").strip()
+                entry_size = max(0, int(info.file_size or 0))
+                if entry_size > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Comic archive image '{entry_name}' is too large ({entry_size} bytes > "
+                            f"{VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES})."
+                        ),
+                    )
+                total_decompressed += entry_size
+                if total_decompressed > VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "Comic archive is too large after decompression "
+                            f"({total_decompressed} bytes > {VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES})."
+                        ),
+                    )
+                try:
+                    with archive.open(info, "r") as handle:
+                        image_payload = handle.read(VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES + 1)
+                except Exception:
+                    continue
+                if len(image_payload) > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Comic archive image '{entry_name}' exceeded read limit "
+                            f"({VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES} bytes)."
+                        ),
+                    )
+                results.append((Path(entry_name or "image.png").name, bytes(image_payload)))
+            return results
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read comic archive: {exc}") from exc
+
+
 def _reader_extract_epub_text(payload: bytes) -> str:
     content = bytes(payload or b"")
     if not content:
         return ""
     try:
         with zipfile.ZipFile(BytesIO(content), "r") as archive:
-            names = [
-                name
-                for name in archive.namelist()
-                if str(name or "").lower().endswith((".xhtml", ".html", ".htm", ".xml"))
+            infos = [
+                info
+                for info in archive.infolist()
+                if not info.is_dir() and str(info.filename or "").lower().endswith((".xhtml", ".html", ".htm", ".xml"))
             ]
-            names.sort()
+            if len(infos) > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"EPUB archive has too many text entries ({len(infos)} > "
+                        f"{VF_READER_UPLOAD_MAX_ARCHIVE_ENTRIES})."
+                    ),
+                )
+            infos.sort(key=lambda item: str(item.filename or "").lower())
             text_parts: list[str] = []
-            for name in names:
+            total_decompressed = 0
+            for info in infos:
+                entry_name = str(info.filename or "").strip()
+                entry_size = max(0, int(info.file_size or 0))
+                if entry_size > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"EPUB entry '{entry_name}' is too large ({entry_size} bytes > "
+                            f"{VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES})."
+                        ),
+                    )
+                total_decompressed += entry_size
+                if total_decompressed > VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "EPUB archive is too large after decompression "
+                            f"({total_decompressed} bytes > {VF_READER_UPLOAD_MAX_ARCHIVE_DECOMPRESSED_BYTES})."
+                        ),
+                    )
                 try:
-                    markup = archive.read(name).decode("utf-8", errors="replace")
+                    with archive.open(info, "r") as handle:
+                        markup_bytes = handle.read(VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES + 1)
+                    if len(markup_bytes) > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                f"EPUB entry '{entry_name}' exceeded read limit "
+                                f"({VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES} bytes)."
+                            ),
+                        )
+                    markup = bytes(markup_bytes).decode("utf-8", errors="replace")
+                except HTTPException:
+                    raise
                 except Exception:
                     continue
                 soup = BeautifulSoup(markup, "html.parser")
@@ -14856,8 +15176,58 @@ def _reader_extract_epub_text(payload: bytes) -> str:
                 if chunk.strip():
                     text_parts.append(chunk.strip())
             return "\n\n".join(text_parts).strip()
+    except HTTPException:
+        raise
     except Exception:
         return ""
+
+
+def _reader_extract_docx_text(payload: bytes) -> str:
+    content = bytes(payload or b"")
+    if not content:
+        return ""
+    try:
+        with zipfile.ZipFile(BytesIO(content), "r") as archive:
+            entry_name = "word/document.xml"
+            if entry_name not in set(archive.namelist()):
+                return ""
+            info = archive.getinfo(entry_name)
+            entry_size = max(0, int(info.file_size or 0))
+            if entry_size > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"DOCX document.xml is too large ({entry_size} bytes > "
+                        f"{VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES})."
+                    ),
+                )
+            with archive.open(info, "r") as handle:
+                xml_bytes = handle.read(VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES + 1)
+            if len(xml_bytes) > VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        "DOCX document.xml exceeded read limit "
+                        f"({VF_READER_UPLOAD_MAX_ARCHIVE_ENTRY_BYTES} bytes)."
+                    ),
+                )
+    except HTTPException:
+        raise
+    except Exception:
+        return ""
+
+    try:
+        root = ET.fromstring(bytes(xml_bytes))
+    except Exception:
+        return ""
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs: list[str] = []
+    for paragraph in root.findall(".//w:p", ns):
+        parts = [str(node.text or "") for node in paragraph.findall(".//w:t", ns) if str(node.text or "").strip()]
+        merged = collapse_whitespace("".join(parts))
+        if merged:
+            paragraphs.append(merged)
+    return "\n\n".join(paragraphs).strip()
 
 
 def _reader_upload_page_rows_from_pdf(pdf_bytes: bytes) -> list[dict[str, Any]]:
@@ -14935,7 +15305,7 @@ def _reader_detect_upload_content_kind(
         suffix = str((item or {}).get("suffix") or "").strip().lower()
         pdf_text_chars = int((item or {}).get("pdfTextChars") or 0)
         pdf_likely_scanned = bool((item or {}).get("pdfLikelyScanned"))
-        if suffix in {".txt", ".md", ".epub"}:
+        if suffix in {".txt", ".md", ".epub", ".docx"}:
             book_score += 6
         elif suffix in {".cbz", ".zip", ".png", ".jpg", ".jpeg", ".webp"}:
             comic_score += 6
@@ -15104,6 +15474,12 @@ def _reader_resume_payload(progress: dict[str, Any], *, session_id: str = "") ->
     updated_at = str(safe_progress.get("updatedAt") or "").strip()
     has_progress = consumed_chars > 0 or current_panel_index > 0
     progress_pct = float(safe_progress.get("progressPct") or 0)
+    restore_state = _reader_build_restore_state(
+        safe_progress.get("restoreState"),
+        active_item_index=int(safe_progress.get("activeItemIndex") or 0),
+        active_unit_id=str(safe_progress.get("activeUnitId") or ""),
+        viewport_anchor=str(safe_progress.get("viewportAnchor") or ""),
+    )
     return {
         "hasProgress": has_progress,
         "consumedChars": consumed_chars,
@@ -15111,6 +15487,7 @@ def _reader_resume_payload(progress: dict[str, Any], *, session_id: str = "") ->
         "progressPct": progress_pct,
         "updatedAt": updated_at,
         "sessionId": str(session_id or "").strip(),
+        "restoreState": restore_state,
     }
 
 
@@ -15126,6 +15503,84 @@ def _reader_session_active_item_index(session: dict[str, Any]) -> int:
         if int(item.get("endChar") or 0) > consumed_chars:
             return index
     return max(0, len(windows) - 1)
+
+
+def _reader_current_restore_state(session: dict[str, Any]) -> dict[str, Any]:
+    safe_session = dict(session or {})
+    active_item_index = _reader_session_active_item_index(safe_session)
+    active_unit_id = str(safe_session.get("activeUnitId") or "").strip()
+    viewport_anchor = str(safe_session.get("viewportAnchor") or "").strip()
+    return _reader_build_restore_state(
+        safe_session.get("restoreState"),
+        active_item_index=active_item_index,
+        active_unit_id=active_unit_id,
+        viewport_anchor=viewport_anchor,
+    )
+
+
+def _reader_apply_restore_state(
+    session: dict[str, Any],
+    restore_state: object = None,
+    *,
+    active_item_index: Optional[int] = None,
+    active_unit_id: str = "",
+    viewport_anchor: str = "",
+) -> dict[str, Any]:
+    safe_session = dict(session or {})
+    current_active_item_index = (
+        _reader_session_active_item_index(safe_session)
+        if active_item_index is None
+        else max(0, int(active_item_index))
+    )
+    normalized = _reader_build_restore_state(
+        restore_state,
+        active_item_index=current_active_item_index,
+        active_unit_id=active_unit_id or str(safe_session.get("activeUnitId") or ""),
+        viewport_anchor=viewport_anchor or str(safe_session.get("viewportAnchor") or ""),
+    )
+    safe_session["restoreState"] = normalized
+    safe_session["activeItemIndex"] = int(normalized.get("activeItemIndex") or 0)
+    safe_session["activeUnitId"] = str(normalized.get("activeUnitId") or "")
+    safe_session["viewportAnchor"] = str(normalized.get("viewportAnchor") or "")
+    return safe_session
+
+
+def _reader_progress_payload_from_session(session: dict[str, Any]) -> dict[str, Any]:
+    safe_session = dict(session or {})
+    multi_speaker_enabled = _reader_normalize_multi_speaker_enabled(
+        safe_session.get("multiSpeakerEnabled"),
+        default=True,
+    )
+    restore_state = _reader_current_restore_state(safe_session)
+    return {
+        "consumedChars": int(safe_session.get("consumedChars") or 0),
+        "currentPanelIndex": int(safe_session.get("currentPanelIndex") or 0),
+        "directionOverride": str(safe_session.get("direction") or ""),
+        "readingMode": str(safe_session.get("readingMode") or ""),
+        "autoAdvanceProfile": str(safe_session.get("autoAdvanceProfile") or "off"),
+        "musicTrackId": str(safe_session.get("musicTrackId") or "m_none"),
+        "sourceLanguage": str(safe_session.get("sourceLanguage") or "en"),
+        "targetLanguage": str(safe_session.get("targetLanguage") or safe_session.get("sourceLanguage") or "en"),
+        "pageViewMode": str(safe_session.get("pageViewMode") or "original"),
+        "ttsLanguageMode": str(safe_session.get("ttsLanguageMode") or "auto"),
+        "multiSpeakerEnabled": bool(multi_speaker_enabled),
+        "voiceMode": _reader_normalize_voice_mode(
+            safe_session.get("voiceMode"),
+            default="multi" if multi_speaker_enabled else "single",
+        ),
+        "narratorVoiceId": str((safe_session.get("castMemory") or {}).get("Narrator") or safe_session.get("defaultVoiceId") or "v22"),
+        "unitOverrides": _reader_collect_unit_overrides(safe_session),
+        "voiceFallbacks": dict(safe_session.get("voiceFallbacks") or {}),
+        "audioEngine": _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd"),
+        "audioEngineStatus": _reader_normalize_audio_engine_status(
+            safe_session.get("audioEngineStatus"),
+            default="active",
+        ),
+        "restoreState": restore_state,
+        "activeItemIndex": int(restore_state.get("activeItemIndex") or 0),
+        "activeUnitId": str(restore_state.get("activeUnitId") or ""),
+        "viewportAnchor": str(restore_state.get("viewportAnchor") or ""),
+    }
 
 
 def _reader_session_readiness(session: dict[str, Any]) -> dict[str, Any]:
@@ -15233,14 +15688,12 @@ def _reader_decorate_catalog_item(
     if not collection_label:
         if safe_surface == "uploads":
             collection_label = "Recently imported"
-        elif provider == "internet_archive":
-            collection_label = "Archive Collection"
-        elif provider == "open_library":
-            collection_label = "Open Shelf"
-        elif provider == "mangadex":
-            collection_label = "MangaDex Live"
-        elif provider == "mediawiki":
-            collection_label = "Wikisource"
+        elif provider == "project_gutenberg":
+            collection_label = "Project Gutenberg"
+        elif provider == "standard_ebooks":
+            collection_label = "Standard Ebooks"
+        elif provider == "pepper_carrot":
+            collection_label = "Pepper&Carrot"
         else:
             collection_label = "Reader Catalog"
     source_language = _reader_normalize_language(
@@ -15286,15 +15739,15 @@ def _reader_build_library_payload(uid: str, *, surface: str = "all", region_id: 
         safe_surface = "all"
     safe_search = _reader_search_term(search_query)
     requested_surfaces = {"books", "comics", "uploads"} if safe_surface == "all" else {safe_surface}
-    uploads = [_reader_normalize_upload_item(item) for item in _reader_upload_list(uid)] if "uploads" in requested_surfaces else []
+    uploads = [_reader_normalize_upload_item(item) for item in _reader_upload_list(uid)]
     books = (
         [normalize_reader_catalog_item(item) for item in _reader_catalog_items(safe_region_id, surface="books", search_query=safe_search)]
-        if "books" in requested_surfaces
+        if "books" in requested_surfaces and not VF_READER_IMPORTS_ONLY
         else []
     )
     comics = (
         [normalize_reader_catalog_item(item) for item in _reader_catalog_items(safe_region_id, surface="comics", search_query=safe_search)]
-        if "comics" in requested_surfaces
+        if "comics" in requested_surfaces and not VF_READER_IMPORTS_ONLY
         else []
     )
     progress_docs = _reader_progress_list(uid)
@@ -15316,11 +15769,26 @@ def _reader_build_library_payload(uid: str, *, surface: str = "all", region_id: 
         if work_key and work_key not in session_lookup:
             session_lookup[work_key] = saved
         active_sessions.append(_reader_session_public_view(saved))
-    all_items = [
-        _reader_decorate_catalog_item(uid, item, progress_lookup=progress_lookup, session_lookup=session_lookup)
-        for item in [*uploads, *books, *comics]
-    ]
-    visible_items = list(all_items)
+    if VF_READER_IMPORTS_ONLY:
+        upload_items = [
+            _reader_decorate_catalog_item(uid, item, progress_lookup=progress_lookup, session_lookup=session_lookup)
+            for item in uploads
+        ]
+        if safe_surface == "books":
+            all_items = [item for item in upload_items if normalize_reader_content_kind(item.get("contentKind")) == "book"]
+        elif safe_surface == "comics":
+            all_items = [item for item in upload_items if normalize_reader_content_kind(item.get("contentKind")) == "comic"]
+        elif safe_surface == "uploads":
+            all_items = upload_items
+        else:
+            all_items = upload_items
+        visible_items = list(all_items)
+    else:
+        all_items = [
+            _reader_decorate_catalog_item(uid, item, progress_lookup=progress_lookup, session_lookup=session_lookup)
+            for item in [*uploads, *books, *comics]
+        ]
+        visible_items = list(all_items)
     continue_reading = [
         item for item in all_items
         if bool(((item.get("resume") or {}).get("hasProgress"))) or str(item.get("sessionId") or "").strip()
@@ -15339,16 +15807,26 @@ def _reader_build_library_payload(uid: str, *, surface: str = "all", region_id: 
         key=lambda item: str(item.get("createdAt") or ""),
         reverse=True,
     )
-    trending = [item for item in all_items if str(item.get("surface") or "") != "uploads"]
-    trending.sort(
-        key=lambda item: (
-            str(item.get("provider") or "") == "mangadex",
-            str(item.get("provider") or "") == "internet_archive",
-            str(item.get("provider") or "") == "open_library",
-            float(((item.get("resume") or {}).get("progressPct") or 0)),
-        ),
-        reverse=True,
-    )
+    if VF_READER_IMPORTS_ONLY:
+        trending = sorted(
+            all_items,
+            key=lambda item: (
+                float(((item.get("resume") or {}).get("progressPct") or 0)),
+                str(item.get("updatedAt") or item.get("createdAt") or ""),
+            ),
+            reverse=True,
+        )
+    else:
+        trending = [item for item in all_items if str(item.get("surface") or "") != "uploads"]
+        trending.sort(
+            key=lambda item: (
+                str(item.get("provider") or "") == "pepper_carrot",
+                str(item.get("provider") or "") == "standard_ebooks",
+                str(item.get("provider") or "") == "project_gutenberg",
+                float(((item.get("resume") or {}).get("progressPct") or 0)),
+            ),
+            reverse=True,
+        )
     providers = sorted({str(item.get("provider") or "").strip() for item in visible_items if str(item.get("provider") or "").strip()})
     collections = sorted({str(item.get("collectionLabel") or "").strip() for item in visible_items if str(item.get("collectionLabel") or "").strip()})
     return {
@@ -15361,8 +15839,28 @@ def _reader_build_library_payload(uid: str, *, surface: str = "all", region_id: 
         "counts": {
             "all": len(all_items),
             "visible": len(visible_items),
-            "books": len([item for item in all_items if str(item.get("surface") or "") == "books"]),
-            "comics": len([item for item in all_items if str(item.get("surface") or "") == "comics"]),
+            "books": len(
+                [
+                    item
+                    for item in all_items
+                    if (
+                        normalize_reader_content_kind(item.get("contentKind")) == "book"
+                        if VF_READER_IMPORTS_ONLY
+                        else str(item.get("surface") or "") == "books"
+                    )
+                ]
+            ),
+            "comics": len(
+                [
+                    item
+                    for item in all_items
+                    if (
+                        normalize_reader_content_kind(item.get("contentKind")) == "comic"
+                        if VF_READER_IMPORTS_ONLY
+                        else str(item.get("surface") or "") == "comics"
+                    )
+                ]
+            ),
             "uploads": len([item for item in all_items if str(item.get("surface") or "") == "uploads"]),
             "resumable": len(continue_reading),
         },
@@ -15378,37 +15876,6 @@ def _reader_build_library_payload(uid: str, *, surface: str = "all", region_id: 
             "recentlyImported": recently_imported[:8],
         },
     }
-
-
-def _reader_resolve_archive_txt_url(item: dict[str, Any]) -> str:
-    safe_item = dict(item or {})
-    explicit = str(safe_item.get("archiveTxtUrl") or "").strip()
-    if explicit:
-        return explicit
-    source_url = str(safe_item.get("sourceUrl") or "").strip()
-    if "archive.org/details/" not in source_url:
-        return ""
-    identifier = source_url.rstrip("/").split("/")[-1].strip()
-    if not identifier:
-        return ""
-    try:
-        response = requests.get(
-            f"https://archive.org/metadata/{identifier}",
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
-            timeout=(4, 10),
-        )
-        response.raise_for_status()
-        files = list((response.json() or {}).get("files") or [])
-    except Exception:
-        return ""
-    for file_item in files:
-        if not isinstance(file_item, dict):
-            continue
-        name = str(file_item.get("name") or "").strip()
-        lower_name = name.lower()
-        if lower_name.endswith(".txt") or lower_name.endswith("_djvu.txt"):
-            return f"https://archive.org/download/{identifier}/{name}"
-    return ""
 
 
 def _reader_fetch_text_from_url(url: str) -> str:
@@ -15439,9 +15906,9 @@ def _reader_catalog_book_text(item: dict[str, Any]) -> str:
     sample_text = str(safe_item.get("sampleText") or "").strip()
     if sample_text:
         return sample_text
-    archive_txt_url = _reader_resolve_archive_txt_url(safe_item)
-    if archive_txt_url:
-        text = _reader_fetch_text_from_url(archive_txt_url)
+    content_url = str(safe_item.get("contentUrl") or "").strip()
+    if content_url:
+        text = _reader_fetch_text_from_url(content_url)
         if text:
             return text
     source_url = str(safe_item.get("sourceUrl") or "").strip()
@@ -15632,6 +16099,14 @@ def _reader_purge_cached_audio(session: dict[str, Any]) -> dict[str, Any]:
 
 def _reader_refresh_session(session: dict[str, Any]) -> dict[str, Any]:
     safe_session = dict(session or {})
+    safe_session["audioEngine"] = _reader_normalize_audio_engine(
+        safe_session.get("audioEngine"),
+        default="tts_hd",
+    )
+    safe_session["audioEngineStatus"] = _reader_normalize_audio_engine_status(
+        safe_session.get("audioEngineStatus"),
+        default="active",
+    )
     delete_at_ms = int(safe_session.get("deleteAtMs") or 0)
     if delete_at_ms > 0 and delete_at_ms <= _reader_now_ms():
         safe_session = _reader_purge_cached_audio(safe_session)
@@ -15666,7 +16141,16 @@ def _reader_refresh_session(session: dict[str, Any]) -> dict[str, Any]:
     safe_session["panels"] = refreshed_panels
     safe_session["scheduledWindowEndChar"] = scheduled_window_end_char
     safe_session["scheduledPanelCount"] = scheduled_panel_count
-    return safe_session
+    active_item_hint = safe_session.get("activeItemIndex")
+    if active_item_hint is None:
+        active_item_hint = _reader_session_active_item_index(safe_session)
+    return _reader_apply_restore_state(
+        safe_session,
+        safe_session.get("restoreState"),
+        active_item_index=int(active_item_hint),
+        active_unit_id=str(safe_session.get("activeUnitId") or ""),
+        viewport_anchor=str(safe_session.get("viewportAnchor") or ""),
+    )
 
 
 def _reader_public_unit_view(
@@ -15674,6 +16158,7 @@ def _reader_public_unit_view(
     *,
     page_view_mode: str,
     target_language: str,
+    content_kind: str,
 ) -> dict[str, Any]:
     safe_unit = dict(unit or {})
     source_text = _reader_unit_source_text(safe_unit)
@@ -15687,7 +16172,12 @@ def _reader_public_unit_view(
         safe_unit["translatedText"] = translated_text
     safe_unit["displayText"] = translated_text if page_view_mode == "translated" and translated_text else source_text
     safe_unit["translationStatus"] = str(safe_unit.get("translationStatus") or ("ready" if translated_text and translated_language == target_language else "pending"))
-    safe_unit["estimatedReadMs"] = int(safe_unit.get("estimatedReadMs") or _reader_estimated_read_ms(source_text))
+    safe_unit["estimatedReadMs"] = int(safe_unit.get("estimatedReadMs") or _reader_estimated_read_ms(source_text, content_kind=content_kind))
+    safe_unit["textOverrideStatus"] = str(
+        safe_unit.get("textOverrideStatus")
+        or ("edited" if str(safe_unit.get("overrideText") or "").strip() else "none")
+    )
+    safe_unit["pacing"] = _reader_unit_pacing_meta(safe_unit, content_kind=content_kind)
     return safe_unit
 
 
@@ -15697,7 +16187,9 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
     consumed_chars = max(0, int(safe_session.get("consumedChars") or 0))
     total_panels = int(safe_session.get("totalPanels") or 0)
     current_panel_index = max(0, int(safe_session.get("currentPanelIndex") or 0))
-    active_item_index = _reader_session_active_item_index(safe_session)
+    restore_state = _reader_current_restore_state(safe_session)
+    restore_active_item = restore_state.get("activeItemIndex")
+    active_item_index = int(_reader_session_active_item_index(safe_session) if restore_active_item is None else restore_active_item)
     readiness = _reader_session_readiness(safe_session)
     prep = _reader_normalize_prep(
         safe_session.get("prep"),
@@ -15711,6 +16203,14 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
         safe_session.get("pageViewMode"),
         source_language=source_language,
         target_language=target_language,
+    )
+    audio_engine = _reader_normalize_audio_engine(
+        safe_session.get("audioEngine"),
+        default="tts_hd",
+    )
+    audio_engine_status = _reader_normalize_audio_engine_status(
+        safe_session.get("audioEngineStatus"),
+        default="active",
     )
     multi_speaker_enabled = _reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=True)
     return {
@@ -15733,7 +16233,14 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
         "targetLanguage": target_language,
         "pageViewMode": page_view_mode,
         "ttsLanguageMode": _reader_normalize_tts_language_mode(safe_session.get("ttsLanguageMode")),
+        "audioEngine": audio_engine,
+        "audioEngineStatus": audio_engine_status,
         "multiSpeakerEnabled": multi_speaker_enabled,
+        "voiceMode": _reader_normalize_voice_mode(
+            safe_session.get("voiceMode"),
+            default="multi" if multi_speaker_enabled else "single",
+        ),
+        "narratorVoiceId": str((safe_session.get("castMemory") or {}).get("Narrator") or safe_session.get("defaultVoiceId") or "v22"),
         "effectiveMultiSpeakerMode": str(
             safe_session.get("effectiveMultiSpeakerMode")
             or ("single" if not multi_speaker_enabled else "")
@@ -15757,7 +16264,9 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
         "prep": prep,
         "resumeToken": str(safe_session.get("workKey") or ""),
         "activeItemIndex": active_item_index,
+        "restoreState": restore_state,
         "savepointDownloadUrl": f"/reader/sessions/{str(safe_session.get('id') or '')}/export",
+        "unitOverrides": _reader_collect_unit_overrides(safe_session),
         "stats": {
             "totalChars": total_chars,
             "totalPanels": total_panels,
@@ -15768,6 +16277,29 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
             "vfPerChar": float(READER_BILLING_VF_PER_CHAR),
             "rule": "1 char = 1.5 VF",
             "label": "Reader pricing: 1 char = 1.5 VF",
+            "engine": "GEM",
+            "engineLabel": "Gemini TTS HD" if audio_engine != "native_audio_dialog" else "Gemini Native Audio Dialog",
+            "modelRouting": {
+                "primary": VF_READER_TTS_PRIMARY_MODEL,
+                "fallback": VF_READER_TTS_FALLBACK_MODEL,
+                "policy": "strict_order",
+            },
+            "engineRouting": {
+                "selected": audio_engine,
+                "status": audio_engine_status,
+                "tts_hd": {
+                    "engine": "GEM",
+                    "label": "Gemini TTS HD",
+                    "primaryModel": VF_READER_TTS_PRIMARY_MODEL,
+                    "fallbackModel": VF_READER_TTS_FALLBACK_MODEL,
+                },
+                "native_audio_dialog": {
+                    "engine": "GEM",
+                    "label": "Gemini Native Audio Dialog (Experimental)",
+                    "model": VF_READER_NATIVE_AUDIO_MODEL,
+                    "enabled": bool(VF_READER_NATIVE_AUDIO_ENABLED),
+                },
+            },
         },
         "limits": {
             "textWindowChars": int(READER_TEXT_WINDOW_CHARS),
@@ -15777,12 +16309,22 @@ def _reader_session_public_view(session: dict[str, Any]) -> dict[str, Any]:
             "deleteWarningMs": int(READER_SESSION_DELETE_WARNING_MS),
         },
         "windows": [
-            _reader_public_unit_view(dict(item), page_view_mode=page_view_mode, target_language=target_language)
+            _reader_public_unit_view(
+                dict(item),
+                page_view_mode=page_view_mode,
+                target_language=target_language,
+                content_kind="book",
+            )
             for item in list(safe_session.get("windows") or [])
             if isinstance(item, dict)
         ],
         "panels": [
-            _reader_public_unit_view(dict(item), page_view_mode=page_view_mode, target_language=target_language)
+            _reader_public_unit_view(
+                dict(item),
+                page_view_mode=page_view_mode,
+                target_language=target_language,
+                content_kind="comic",
+            )
             for item in list(safe_session.get("panels") or [])
             if isinstance(item, dict)
         ],
@@ -15907,32 +16449,43 @@ def _reader_remote_comic_fallback_title(item: dict[str, Any]) -> str:
 def _reader_catalog_comic_page_sources(item: dict[str, Any]) -> list[str]:
     safe_item = normalize_reader_catalog_item(item)
     provider = str(safe_item.get("provider") or "").strip().lower()
-    if provider != "mangadex":
+    if provider != "pepper_carrot":
         return []
     source_meta = dict(safe_item.get("sourceMeta") or {})
-    chapter_id = str(source_meta.get("chapterId") or "").strip()
-    if not chapter_id:
+    episode_url = (
+        str(source_meta.get("episodeUrl") or "").strip()
+        or str(safe_item.get("contentUrl") or "").strip()
+        or str(safe_item.get("sourceUrl") or "").strip()
+    )
+    if not episode_url:
         return []
     try:
         response = requests.get(
-            f"https://api.mangadex.org/at-home/server/{quote(chapter_id)}",
-            headers={"User-Agent": _reader_public_user_agent(), "Accept": "application/json"},
+            episode_url,
+            headers={"User-Agent": _reader_public_user_agent(), "Accept": "text/html,application/xhtml+xml"},
             timeout=(4, 12),
         )
         response.raise_for_status()
-        payload = response.json() or {}
     except Exception:
         return []
-    chapter_payload = dict(payload.get("chapter") or {})
-    base_url = str(payload.get("baseUrl") or "").strip()
-    chapter_hash = str(chapter_payload.get("hash") or "").strip()
-    data_saver = [str(name).strip() for name in list(chapter_payload.get("dataSaver") or []) if str(name).strip()]
-    data_full = [str(name).strip() for name in list(chapter_payload.get("data") or []) if str(name).strip()]
-    image_names = data_saver or data_full
-    if not base_url or not chapter_hash or not image_names:
-        return []
-    path_prefix = "data-saver" if data_saver else "data"
-    return [f"{base_url}/{path_prefix}/{chapter_hash}/{quote(image_name)}" for image_name in image_names]
+    soup = BeautifulSoup(response.text[:2_000_000], "html.parser")
+    page_sources: list[str] = []
+    seen_urls: set[str] = set()
+    for image in soup.find_all("img", src=True):
+        image_url = urljoin(episode_url, str(image.get("src") or "").strip())
+        lower_url = image_url.lower()
+        if (
+            not image_url
+            or image_url in seen_urls
+            or "/0_sources/" not in lower_url
+            or "pepper-and-carrot" not in lower_url
+            or "/low-res/" not in lower_url
+            or not lower_url.endswith((".jpg", ".jpeg", ".png", ".webp"))
+        ):
+            continue
+        seen_urls.add(image_url)
+        page_sources.append(image_url)
+    return page_sources
 
 
 def _reader_catalog_comic_manifest(item: dict[str, Any]) -> list[dict[str, Any]]:
@@ -15980,7 +16533,7 @@ def _reader_is_async_remote_comic_session(session: dict[str, Any]) -> bool:
         return False
     if str(safe_session.get("sourceKind") or "").strip().lower() != "catalog":
         return False
-    if str(safe_session.get("provider") or "").strip().lower() != "mangadex":
+    if str(safe_session.get("provider") or "").strip().lower() not in _READER_ASYNC_REMOTE_COMIC_PROVIDERS:
         return False
     return bool([str(item).strip() for item in list(safe_session.get("remotePageSources") or []) if str(item).strip()])
 
@@ -16240,6 +16793,13 @@ def _reader_tts_text_for_unit(session: dict[str, Any], unit: dict[str, Any]) -> 
     return source_text
 
 
+def _reader_tts_model_route(audio_engine: str) -> tuple[str, list[str]]:
+    safe_engine = _reader_normalize_audio_engine(audio_engine, default="tts_hd")
+    if safe_engine == "native_audio_dialog":
+        return VF_READER_NATIVE_AUDIO_MODEL, [VF_READER_NATIVE_AUDIO_MODEL]
+    return VF_READER_TTS_PRIMARY_MODEL, [VF_READER_TTS_PRIMARY_MODEL, VF_READER_TTS_FALLBACK_MODEL]
+
+
 def _reader_create_tts_job(
     request: Request,
     *,
@@ -16251,10 +16811,16 @@ def _reader_create_tts_job(
     multi_speaker_mode: Optional[str] = None,
     line_map: Optional[list[dict[str, Any]]] = None,
     speaker_voices: Optional[list[dict[str, Any]]] = None,
+    route_audio_engine: Optional[str] = None,
 ) -> str:
+    model, model_candidates = _reader_tts_model_route(
+        route_audio_engine or str(session.get("audioEngine") or "tts_hd")
+    )
     payload = TtsSynthesizeRequest(
         engine="GEM",
         text=str(text or "").strip(),
+        model=model,
+        modelCandidates=model_candidates,
         voiceId=str(voice_id or "v21").strip() or "v21",
         language=str(language or "en").strip() or "en",
         request_id=request_id,
@@ -16270,6 +16836,103 @@ def _reader_create_tts_job(
     if not job_id:
         raise HTTPException(status_code=502, detail="Failed to queue Reader TTS job.")
     return job_id
+
+
+def _reader_create_tts_job_routed(
+    request: Request,
+    *,
+    session: dict[str, Any],
+    text: str,
+    request_id: str,
+    voice_id: str,
+    language: str,
+    multi_speaker_mode: Optional[str] = None,
+    line_map: Optional[list[dict[str, Any]]] = None,
+    speaker_voices: Optional[list[dict[str, Any]]] = None,
+    route_audio_engine: Optional[str] = None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "session": session,
+        "text": text,
+        "request_id": request_id,
+        "voice_id": voice_id,
+        "language": language,
+        "multi_speaker_mode": multi_speaker_mode,
+        "line_map": line_map,
+        "speaker_voices": speaker_voices,
+    }
+    if route_audio_engine is not None:
+        try:
+            return _reader_create_tts_job(
+                request,
+                **kwargs,
+                route_audio_engine=route_audio_engine,
+            )
+        except TypeError as exc:
+            if "route_audio_engine" not in str(exc):
+                raise
+    return _reader_create_tts_job(request, **kwargs)
+
+
+def _reader_create_tts_job_with_audio_engine_fallback(
+    request: Request,
+    *,
+    session: dict[str, Any],
+    text: str,
+    request_id: str,
+    voice_id: str,
+    language: str,
+    multi_speaker_mode: Optional[str] = None,
+    line_map: Optional[list[dict[str, Any]]] = None,
+    speaker_voices: Optional[list[dict[str, Any]]] = None,
+) -> tuple[dict[str, Any], str, str]:
+    safe_session = dict(session or {})
+    preferred_engine = _reader_normalize_audio_engine(
+        safe_session.get("audioEngine"),
+        default="tts_hd",
+    )
+    route_engine = preferred_engine
+    if route_engine == "native_audio_dialog" and not VF_READER_NATIVE_AUDIO_ENABLED:
+        route_engine = "tts_hd"
+        safe_session["audioEngineStatus"] = "unavailable"
+    try:
+        job_id = _reader_create_tts_job_routed(
+            request,
+            session=safe_session,
+            text=text,
+            request_id=request_id,
+            voice_id=voice_id,
+            language=language,
+            multi_speaker_mode=multi_speaker_mode,
+            line_map=line_map,
+            speaker_voices=speaker_voices,
+            route_audio_engine=route_engine,
+        )
+        if route_engine != "native_audio_dialog":
+            safe_session["audioEngineStatus"] = _reader_normalize_audio_engine_status(
+                safe_session.get("audioEngineStatus"),
+                default="active",
+            )
+        else:
+            safe_session["audioEngineStatus"] = "active"
+        return safe_session, job_id, route_engine
+    except Exception:
+        if route_engine != "native_audio_dialog":
+            raise
+        fallback_job_id = _reader_create_tts_job_routed(
+            request,
+            session=safe_session,
+            text=text,
+            request_id=request_id,
+            voice_id=voice_id,
+            language=language,
+            multi_speaker_mode=multi_speaker_mode,
+            line_map=line_map,
+            speaker_voices=speaker_voices,
+            route_audio_engine="tts_hd",
+        )
+        safe_session["audioEngineStatus"] = "fallback_to_tts"
+        return safe_session, fallback_job_id, "tts_hd"
 
 
 def _reader_schedule_text_window(session: dict[str, Any], request: Request) -> dict[str, Any]:
@@ -16301,7 +16964,7 @@ def _reader_schedule_text_window(session: dict[str, Any], request: Request) -> d
             default_voice_id=default_voice_id,
         )
         cast_memory = dict(safe_session.get("castMemory") or {})
-        job_id = _reader_create_tts_job(
+        safe_session, job_id, routed_engine = _reader_create_tts_job_with_audio_engine_fallback(
             request,
             session=safe_session,
             text=tts_text,
@@ -16314,6 +16977,9 @@ def _reader_schedule_text_window(session: dict[str, Any], request: Request) -> d
         )
         item["jobId"] = job_id
         item["status"] = "queued"
+        item["audioEngine"] = routed_engine
+        if routed_engine == "tts_hd" and _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd") == "native_audio_dialog":
+            item["fallbackFromNativeAudio"] = True
         windows[index] = item
         safe_session["windows"] = windows
         safe_session["cachedChars"] = int(safe_session.get("cachedChars") or 0) + char_count
@@ -16358,7 +17024,7 @@ def _reader_schedule_panel_batch(session: dict[str, Any], request: Request) -> d
             default_voice_id=default_voice_id,
         )
         cast_memory = dict(safe_session.get("castMemory") or {})
-        job_id = _reader_create_tts_job(
+        safe_session, job_id, routed_engine = _reader_create_tts_job_with_audio_engine_fallback(
             request,
             session=safe_session,
             text=tts_text,
@@ -16371,10 +17037,135 @@ def _reader_schedule_panel_batch(session: dict[str, Any], request: Request) -> d
         )
         item["audioJobId"] = job_id
         item["audioStatus"] = "queued"
+        item["audioEngine"] = routed_engine
+        if routed_engine == "tts_hd" and _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd") == "native_audio_dialog":
+            item["fallbackFromNativeAudio"] = True
         panels[index] = item
         safe_session["cachedChars"] = int(safe_session.get("cachedChars") or 0) + char_count
         scheduled += 1
     safe_session["panels"] = panels
+    return safe_session
+
+
+def _reader_recover_failed_native_jobs(session: dict[str, Any], request: Request) -> dict[str, Any]:
+    safe_session = _reader_refresh_session(session)
+    if _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd") != "native_audio_dialog":
+        return safe_session
+
+    cast_memory = dict(safe_session.get("castMemory") or {})
+    safe_session, default_voice_id = _reader_resolve_voice_for_session(
+        safe_session,
+        speaker="Narrator",
+        requested_voice_id=str(cast_memory.get("Narrator") or safe_session.get("defaultVoiceId") or "v22"),
+    )
+    tts_language = (
+        _reader_normalize_language(safe_session.get("targetLanguage"), default="en")
+        if _reader_effective_tts_language_mode(safe_session) == "target"
+        else _reader_normalize_language(safe_session.get("sourceLanguage"), default="en")
+    ) or "en"
+
+    windows = [dict(item) for item in list(safe_session.get("windows") or []) if isinstance(item, dict)]
+    panels = [dict(item) for item in list(safe_session.get("panels") or []) if isinstance(item, dict)]
+
+    recovered_any = False
+
+    for index, item in enumerate(windows):
+        status = str((item.get("job") or {}).get("status") or item.get("status") or "").strip().lower()
+        if status not in {"failed", "error"}:
+            continue
+        if bool(item.get("fallbackFromNativeAudio")):
+            continue
+        item_engine = _reader_normalize_audio_engine(
+            item.get("audioEngine"),
+            default=str(safe_session.get("audioEngine") or "tts_hd"),
+        )
+        if item_engine != "native_audio_dialog":
+            continue
+        tts_text = _reader_tts_text_for_unit(safe_session, item)
+        if not str(tts_text or "").strip():
+            continue
+        safe_session, line_map, resolved_speaker_voices, multi_speaker_mode, _ = _reader_resolve_multi_speaker_payload(
+            safe_session,
+            text=tts_text,
+            cast_memory=cast_memory,
+            default_voice_id=default_voice_id,
+        )
+        cast_memory = dict(safe_session.get("castMemory") or {})
+        try:
+            fallback_job_id = _reader_create_tts_job_routed(
+                request,
+                session=safe_session,
+                text=tts_text,
+                request_id=f"{str(safe_session.get('id') or 'reader')}_window_{index}_fallback",
+                voice_id=default_voice_id,
+                language=tts_language,
+                multi_speaker_mode=multi_speaker_mode,
+                line_map=line_map or None,
+                speaker_voices=resolved_speaker_voices or None,
+                route_audio_engine="tts_hd",
+            )
+        except Exception:
+            safe_session["audioEngineStatus"] = "unavailable"
+            continue
+        item["fallbackFromNativeAudio"] = True
+        item["fallbackFromJobId"] = str(item.get("jobId") or "")
+        item["jobId"] = fallback_job_id
+        item["status"] = "queued"
+        item["audioEngine"] = "tts_hd"
+        windows[index] = item
+        recovered_any = True
+
+    for index, item in enumerate(panels):
+        status = str((item.get("audioJob") or {}).get("status") or item.get("audioStatus") or "").strip().lower()
+        if status not in {"failed", "error"}:
+            continue
+        if bool(item.get("fallbackFromNativeAudio")):
+            continue
+        item_engine = _reader_normalize_audio_engine(
+            item.get("audioEngine"),
+            default=str(safe_session.get("audioEngine") or "tts_hd"),
+        )
+        if item_engine != "native_audio_dialog":
+            continue
+        tts_text = _reader_tts_text_for_unit(safe_session, item)
+        if not str(tts_text or "").strip():
+            continue
+        safe_session, line_map, resolved_speaker_voices, multi_speaker_mode, _ = _reader_resolve_multi_speaker_payload(
+            safe_session,
+            text=tts_text,
+            cast_memory=cast_memory,
+            default_voice_id=default_voice_id,
+        )
+        cast_memory = dict(safe_session.get("castMemory") or {})
+        try:
+            fallback_job_id = _reader_create_tts_job_routed(
+                request,
+                session=safe_session,
+                text=tts_text,
+                request_id=f"{str(safe_session.get('id') or 'reader')}_panel_{index}_fallback",
+                voice_id=default_voice_id,
+                language=tts_language,
+                multi_speaker_mode=multi_speaker_mode,
+                line_map=line_map or None,
+                speaker_voices=resolved_speaker_voices or None,
+                route_audio_engine="tts_hd",
+            )
+        except Exception:
+            safe_session["audioEngineStatus"] = "unavailable"
+            continue
+        item["fallbackFromNativeAudio"] = True
+        item["fallbackFromJobId"] = str(item.get("audioJobId") or "")
+        item["audioJobId"] = fallback_job_id
+        item["audioStatus"] = "queued"
+        item["audioEngine"] = "tts_hd"
+        panels[index] = item
+        recovered_any = True
+
+    if recovered_any:
+        safe_session["windows"] = windows
+        safe_session["panels"] = panels
+        safe_session["audioEngineStatus"] = "fallback_to_tts"
+    safe_session["castMemory"] = cast_memory
     return safe_session
 
 
@@ -16398,6 +17189,13 @@ def reader_legal_ack_status(request: Request) -> JSONResponse:
                 "vfPerChar": float(READER_BILLING_VF_PER_CHAR),
                 "rule": "1 char = 1.5 VF",
                 "label": "Reader pricing: 1 char = 1.5 VF",
+                "engine": "GEM",
+                "engineLabel": "Gemini TTS HD",
+                "modelRouting": {
+                    "primary": VF_READER_TTS_PRIMARY_MODEL,
+                    "fallback": VF_READER_TTS_FALLBACK_MODEL,
+                    "policy": "strict_order",
+                },
             },
         }
     )
@@ -16462,6 +17260,18 @@ def reader_catalog_items(
         work_key = str(refreshed.get("workKey") or "").strip()
         if work_key and work_key not in session_lookup:
             session_lookup[work_key] = refreshed
+    if VF_READER_IMPORTS_ONLY:
+        uploads = [
+            _reader_decorate_catalog_item(uid, _reader_normalize_upload_item(item), progress_lookup=progress_lookup, session_lookup=session_lookup)
+            for item in _reader_upload_list(uid)
+        ]
+        if safe_surface == "books":
+            uploads = [item for item in uploads if normalize_reader_content_kind(item.get("contentKind")) == "book"]
+        elif safe_surface == "comics":
+            uploads = [item for item in uploads if normalize_reader_content_kind(item.get("contentKind")) == "comic"]
+        elif safe_surface != "uploads":
+            uploads = []
+        return JSONResponse({"ok": True, "surface": safe_surface, "items": uploads})
     if safe_surface == "uploads":
         uploads = [
             _reader_decorate_catalog_item(uid, _reader_normalize_upload_item(item), progress_lookup=progress_lookup, session_lookup=session_lookup)
@@ -16479,7 +17289,11 @@ def reader_catalog_items(
 @app.get("/reader/catalog/items/{item_id}")
 def reader_catalog_item_detail(item_id: str, request: Request) -> JSONResponse:
     uid = _require_request_uid(request)
-    item = _reader_catalog_lookup(item_id)
+    item: Optional[dict[str, Any]] = _reader_catalog_lookup(item_id)
+    if not item:
+        upload_item = _reader_upload_get(uid, item_id)
+        if upload_item:
+            item = _reader_normalize_upload_item(upload_item)
     if not item:
         raise HTTPException(status_code=404, detail="Reader catalog item not found.")
     progress_lookup = {
@@ -16504,6 +17318,13 @@ def reader_catalog_item_detail(item_id: str, request: Request) -> JSONResponse:
                 "vfPerChar": float(READER_BILLING_VF_PER_CHAR),
                 "rule": "1 char = 1.5 VF",
                 "label": "Reader pricing: 1 char = 1.5 VF",
+                "engine": "GEM",
+                "engineLabel": "Gemini TTS HD",
+                "modelRouting": {
+                    "primary": VF_READER_TTS_PRIMARY_MODEL,
+                    "fallback": VF_READER_TTS_FALLBACK_MODEL,
+                    "policy": "strict_order",
+                },
             },
         }
     )
@@ -16561,17 +17382,38 @@ async def reader_upload_create(
     prepared_files: list[dict[str, Any]] = []
     extracted_text_parts: list[str] = []
     page_rows: list[dict[str, Any]] = []
+    uploaded_total_bytes = 0
+    ocr_started_at_sec = time.monotonic()
+    ocr_images_used = 0
 
     for upload in list(files or []):
-        payload = await upload.read()
         safe_name = _safe_upload_name(upload.filename, "upload")
         suffix = Path(safe_name).suffix.lower()
         file_names.append(safe_name)
-        _reader_save_binary_artifact(upload_id, f"originals/{safe_name}", payload)
+        upload_dir = _reader_upload_dir(upload_id).resolve()
+        original_path = (upload_dir / "originals" / safe_name).resolve()
+        if not str(original_path).startswith(str(upload_dir)):
+            raise HTTPException(status_code=400, detail="Reader upload file path is not allowed.")
+        written_bytes = await _write_upload_file_chunked(
+            upload,
+            original_path,
+            max_bytes=VF_READER_UPLOAD_MAX_FILE_BYTES,
+        )
+        uploaded_total_bytes += int(written_bytes or 0)
+        if uploaded_total_bytes > VF_READER_UPLOAD_MAX_TOTAL_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Reader upload exceeds total size limit ({VF_READER_UPLOAD_MAX_TOTAL_BYTES} bytes). "
+                    "Split the upload into smaller files."
+                ),
+            )
+        payload = original_path.read_bytes()
         prepared_file: dict[str, Any] = {
             "name": safe_name,
             "suffix": suffix,
             "payload": payload,
+            "sizeBytes": int(written_bytes or len(payload)),
         }
         if suffix == ".pdf":
             extracted, page_stats, likely_scanned = _extract_pdf_text_layer(payload)
@@ -16589,38 +17431,39 @@ async def reader_upload_create(
         if safe_content_kind == "book":
             if suffix in {".txt", ".md"}:
                 extracted_text_parts.append(payload.decode("utf-8", errors="replace"))
+            elif suffix == ".docx":
+                extracted_text_parts.append(_reader_extract_docx_text(payload))
             elif suffix == ".epub":
                 extracted_text_parts.append(_reader_extract_epub_text(payload))
             elif suffix == ".pdf":
                 rows = _reader_upload_page_rows_from_pdf(payload)
+                _reader_assert_page_row_budget(len(page_rows), len(rows))
                 page_rows.extend(rows)
                 extracted_text_parts.extend([str(item.get("text") or "") for item in rows if str(item.get("text") or "").strip()])
             elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+                _reader_assert_page_row_budget(len(page_rows), 1)
+                _reader_assert_ocr_budget(ocr_started_at_sec, ocr_images_used)
                 row = _reader_build_image_page_row(upload_id, safe_name, payload)
+                ocr_images_used += 1
                 page_rows.append(row)
                 extracted_text_parts.append(str(row.get("text") or ""))
         else:
             if suffix == ".pdf":
-                page_rows.extend(_reader_upload_page_rows_from_pdf(payload))
+                rows = _reader_upload_page_rows_from_pdf(payload)
+                _reader_assert_page_row_budget(len(page_rows), len(rows))
+                page_rows.extend(rows)
             elif suffix in {".cbz", ".zip"}:
-                try:
-                    with zipfile.ZipFile(BytesIO(payload), "r") as archive:
-                        names = [
-                            name
-                            for name in archive.namelist()
-                            if str(name or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-                        ]
-                        names.sort()
-                        for name in names:
-                            try:
-                                image_payload = archive.read(name)
-                            except Exception:
-                                continue
-                            page_rows.append(_reader_build_image_page_row(upload_id, Path(name).name, image_payload))
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail=f"Could not read comic archive: {exc}") from exc
+                archive_rows = _reader_iter_archive_image_payloads(payload)
+                _reader_assert_page_row_budget(len(page_rows), len(archive_rows))
+                for archive_name, image_payload in archive_rows:
+                    _reader_assert_ocr_budget(ocr_started_at_sec, ocr_images_used)
+                    page_rows.append(_reader_build_image_page_row(upload_id, archive_name, image_payload))
+                    ocr_images_used += 1
             elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+                _reader_assert_page_row_budget(len(page_rows), 1)
+                _reader_assert_ocr_budget(ocr_started_at_sec, ocr_images_used)
                 page_rows.append(_reader_build_image_page_row(upload_id, safe_name, payload))
+                ocr_images_used += 1
 
     normalized_text = _normalize_import_text("\n\n".join([item for item in extracted_text_parts if str(item).strip()]))
     reading_mode_default = _reader_infer_reading_mode(
@@ -16718,9 +17561,26 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
         payload.multiSpeakerEnabled if payload.multiSpeakerEnabled is not None else progress.get("multiSpeakerEnabled"),
         default=True,
     )
+    requested_voice_mode = _reader_normalize_voice_mode(
+        payload.voiceMode,
+        default="multi" if requested_multi_speaker_enabled else "single",
+    )
+    if payload.voiceMode is not None:
+        requested_multi_speaker_enabled = requested_voice_mode == "multi"
     source_language_override = _reader_normalize_language(
         payload.sourceLanguageOverride or progress.get("sourceLanguageOverride") or progress.get("sourceLanguage"),
         default="",
+    )
+    requested_narrator_voice_id = str(payload.narratorVoiceId or progress.get("narratorVoiceId") or "").strip()
+    requested_audio_engine = _reader_normalize_audio_engine(
+        payload.audioEngine or progress.get("audioEngine"),
+        default="tts_hd",
+    )
+    requested_restore_state = _reader_build_restore_state(
+        progress.get("restoreState"),
+        active_item_index=int(progress.get("activeItemIndex") or 0),
+        active_unit_id=str(progress.get("activeUnitId") or ""),
+        viewport_anchor=str(progress.get("viewportAnchor") or ""),
     )
     if not bool(payload.forceNew):
         existing_session = _reader_find_live_session(uid, work_key)
@@ -16729,8 +17589,32 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
             previous_target = _reader_normalize_language(existing_session.get("targetLanguage"), default=previous_source) or previous_source
             previous_tts_mode = _reader_normalize_tts_language_mode(existing_session.get("ttsLanguageMode"))
             previous_multi_speaker_enabled = _reader_normalize_multi_speaker_enabled(existing_session.get("multiSpeakerEnabled"), default=True)
+            previous_narrator_voice_id = str((existing_session.get("castMemory") or {}).get("Narrator") or existing_session.get("defaultVoiceId") or "v22").strip() or "v22"
+            previous_audio_engine = _reader_normalize_audio_engine(existing_session.get("audioEngine"), default="tts_hd")
             existing_session["autoAdvanceProfile"] = auto_advance_profile
             existing_session["multiSpeakerEnabled"] = requested_multi_speaker_enabled
+            existing_session["voiceMode"] = requested_voice_mode
+            existing_session["audioEngine"] = requested_audio_engine
+            existing_session["audioEngineStatus"] = (
+                "unavailable"
+                if requested_audio_engine == "native_audio_dialog" and not VF_READER_NATIVE_AUDIO_ENABLED
+                else "active"
+            )
+            existing_active_item_hint = existing_session.get("activeItemIndex")
+            if existing_active_item_hint is None:
+                existing_active_item_hint = _reader_session_active_item_index(existing_session)
+            existing_session = _reader_apply_restore_state(
+                existing_session,
+                requested_restore_state,
+                active_item_index=int(existing_active_item_hint),
+                active_unit_id=str(requested_restore_state.get("activeUnitId") or existing_session.get("activeUnitId") or ""),
+                viewport_anchor=str(requested_restore_state.get("viewportAnchor") or existing_session.get("viewportAnchor") or ""),
+            )
+            existing_cast_memory = dict(existing_session.get("castMemory") or {})
+            if requested_narrator_voice_id:
+                existing_cast_memory["Narrator"] = requested_narrator_voice_id
+            existing_session["castMemory"] = existing_cast_memory
+            existing_session["defaultVoiceId"] = str(existing_cast_memory.get("Narrator") or "v22").strip() or "v22"
             if reading_mode_override:
                 existing_session["readingMode"] = _reader_normalize_reading_mode(
                     reading_mode_override,
@@ -16762,12 +17646,15 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
                 or resolved_target != previous_target
                 or resolved_tts_mode != previous_tts_mode
                 or requested_multi_speaker_enabled != previous_multi_speaker_enabled
+                or str(existing_session.get("defaultVoiceId") or "v22").strip() != previous_narrator_voice_id
+                or requested_audio_engine != previous_audio_engine
             ):
                 existing_session = _reader_reset_audio_schedule(existing_session)
                 if normalize_reader_content_kind(existing_session.get("contentKind")) == "book":
                     existing_session = _reader_schedule_text_window(existing_session, request)
                 else:
                     existing_session = _reader_schedule_panel_batch(existing_session, request)
+            existing_session = _reader_recover_failed_native_jobs(existing_session, request)
             saved_existing = _reader_session_set(existing_session)
             if _reader_is_async_remote_comic_session(saved_existing) and not _reader_prep_is_terminal(saved_existing.get("prep")):
                 _reader_enqueue_remote_comic_hydration(uid, str(saved_existing.get("id") or "").strip())
@@ -16775,6 +17662,8 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
     cast_doc = _reader_cast_memory_get(uid, work_key)
     cast_memory = dict(cast_doc.get("voices") or {})
     cast_memory.setdefault("Narrator", "v22")
+    if requested_narrator_voice_id:
+        cast_memory["Narrator"] = requested_narrator_voice_id
 
     if upload_item:
         source = _reader_normalize_upload_item(upload_item)
@@ -16855,7 +17744,11 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
                 item["audioStatus"] = "played"
                 item["purged"] = True
 
-    is_async_remote_comic = bool(remote_page_sources) and source_kind == "catalog" and str(source.get("provider") or "").strip().lower() == "mangadex"
+    is_async_remote_comic = (
+        bool(remote_page_sources)
+        and source_kind == "catalog"
+        and str(source.get("provider") or "").strip().lower() in _READER_ASYNC_REMOTE_COMIC_PROVIDERS
+    )
 
     session = {
         "id": f"reader_session_{uuid.uuid4().hex}",
@@ -16874,7 +17767,14 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
         "targetLanguage": target_language,
         "pageViewMode": page_view_mode,
         "ttsLanguageMode": tts_language_mode,
+        "audioEngine": requested_audio_engine,
+        "audioEngineStatus": (
+            "unavailable"
+            if requested_audio_engine == "native_audio_dialog" and not VF_READER_NATIVE_AUDIO_ENABLED
+            else "active"
+        ),
         "multiSpeakerEnabled": requested_multi_speaker_enabled,
+        "voiceMode": requested_voice_mode,
         "effectiveMultiSpeakerMode": "single",
         "translationState": "idle",
         "translationLeadRatio": 0.0,
@@ -16912,6 +17812,18 @@ def reader_session_create(payload: ReaderSessionCreateRequest, request: Request)
         "remotePageSources": remote_page_sources,
         "remoteFallbackTitle": remote_fallback_title or safe_title,
     }
+    requested_active_item_hint = requested_restore_state.get("activeItemIndex")
+    if requested_active_item_hint is None:
+        requested_active_item_hint = _reader_session_active_item_index(session)
+    session = _reader_apply_restore_state(
+        session,
+        requested_restore_state,
+        active_item_index=int(requested_active_item_hint),
+        active_unit_id=str(requested_restore_state.get("activeUnitId") or ""),
+        viewport_anchor=str(requested_restore_state.get("viewportAnchor") or ""),
+    )
+    if isinstance(progress.get("unitOverrides"), dict):
+        session, _ = _reader_apply_unit_overrides(session, dict(progress.get("unitOverrides") or {}))
     if safe_content_kind == "book":
         session = _reader_schedule_text_window(session, request)
     elif not is_async_remote_comic:
@@ -16928,7 +17840,7 @@ def reader_session_get(session_id: str, request: Request) -> JSONResponse:
     session = _reader_session_get(uid, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Reader session not found.")
-    saved = _reader_session_set(_reader_refresh_session(session))
+    saved = _reader_session_set(_reader_recover_failed_native_jobs(_reader_refresh_session(session), request))
     if _reader_is_async_remote_comic_session(saved) and not _reader_prep_is_terminal(saved.get("prep")):
         _reader_enqueue_remote_comic_hydration(uid, str(saved.get("id") or "").strip())
     return JSONResponse({"ok": True, "session": _reader_session_public_view(saved)})
@@ -16941,19 +17853,53 @@ def reader_session_progress(session_id: str, payload: ReaderSessionProgressReque
     if not session:
         raise HTTPException(status_code=404, detail="Reader session not found.")
     safe_session = _reader_refresh_session(session)
+    previous_audio_engine = _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd")
+    audio_engine_changed = False
+    if payload.audioEngine is not None:
+        next_audio_engine = _reader_normalize_audio_engine(payload.audioEngine, default=previous_audio_engine)
+        if next_audio_engine != previous_audio_engine:
+            safe_session["audioEngine"] = next_audio_engine
+            safe_session["audioEngineStatus"] = (
+                "unavailable"
+                if next_audio_engine == "native_audio_dialog" and not VF_READER_NATIVE_AUDIO_ENABLED
+                else "active"
+            )
+            audio_engine_changed = True
     if payload.consumedChars is not None:
         safe_session["consumedChars"] = max(0, int(payload.consumedChars or 0))
     if str(payload.targetLanguage or "").strip():
         next_target = _reader_normalize_language(payload.targetLanguage, default=str(safe_session.get("sourceLanguage") or "en"))
         if next_target and next_target != str(safe_session.get("targetLanguage") or ""):
             safe_session["targetLanguage"] = next_target
-            safe_session = _reader_reset_audio_schedule(safe_session)
+            audio_engine_changed = True
     if str(payload.pageViewMode or "").strip():
         safe_session["pageViewMode"] = _reader_normalize_page_view_mode(
             payload.pageViewMode,
             source_language=str(safe_session.get("sourceLanguage") or "en"),
             target_language=str(safe_session.get("targetLanguage") or safe_session.get("sourceLanguage") or "en"),
         )
+    if payload.activeItemIndex is not None:
+        safe_session["activeItemIndex"] = max(0, int(payload.activeItemIndex or 0))
+    if str(payload.activeUnitId or "").strip():
+        safe_session["activeUnitId"] = str(payload.activeUnitId or "").strip()
+    if str(payload.viewportAnchor or "").strip():
+        safe_session["viewportAnchor"] = str(payload.viewportAnchor or "").strip()
+    progress_active_item_hint = safe_session.get("activeItemIndex")
+    if progress_active_item_hint is None:
+        progress_active_item_hint = _reader_session_active_item_index(safe_session)
+    safe_session = _reader_apply_restore_state(
+        safe_session,
+        safe_session.get("restoreState"),
+        active_item_index=int(progress_active_item_hint),
+        active_unit_id=str(safe_session.get("activeUnitId") or ""),
+        viewport_anchor=str(safe_session.get("viewportAnchor") or ""),
+    )
+    if audio_engine_changed:
+        safe_session = _reader_reset_audio_schedule(safe_session)
+        if normalize_reader_content_kind(safe_session.get("contentKind")) == "book":
+            safe_session = _reader_schedule_text_window(safe_session, request)
+        else:
+            safe_session = _reader_schedule_panel_batch(safe_session, request)
     safe_session = _reader_warm_translation_units(safe_session)
     if payload.consumedChars is not None:
         while should_schedule_next_text_window(
@@ -16978,22 +17924,11 @@ def reader_session_progress(session_id: str, payload: ReaderSessionProgressReque
             safe_session = _reader_refresh_session(safe_session)
             if int(safe_session.get("cachedChars") or 0) == previous_cached and int(safe_session.get("scheduledPanelCount") or 0) == previous_scheduled:
                 break
+    safe_session = _reader_recover_failed_native_jobs(safe_session, request)
     _reader_progress_set(
         uid,
         str(safe_session.get("workKey") or ""),
-        {
-            "consumedChars": int(safe_session.get("consumedChars") or 0),
-            "currentPanelIndex": int(safe_session.get("currentPanelIndex") or 0),
-            "directionOverride": str(safe_session.get("direction") or ""),
-            "readingMode": str(safe_session.get("readingMode") or ""),
-            "autoAdvanceProfile": str(safe_session.get("autoAdvanceProfile") or "off"),
-            "musicTrackId": str(safe_session.get("musicTrackId") or "m_none"),
-            "sourceLanguage": str(safe_session.get("sourceLanguage") or "en"),
-            "targetLanguage": str(safe_session.get("targetLanguage") or safe_session.get("sourceLanguage") or "en"),
-            "pageViewMode": str(safe_session.get("pageViewMode") or "original"),
-            "ttsLanguageMode": str(safe_session.get("ttsLanguageMode") or "auto"),
-            "multiSpeakerEnabled": bool(_reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=True)),
-        },
+        _reader_progress_payload_from_session(safe_session),
     )
     saved = _reader_session_set(safe_session)
     return JSONResponse({"ok": True, "session": _reader_session_public_view(saved)})
@@ -17006,6 +17941,7 @@ def reader_session_savepoint(session_id: str, payload: ReaderSessionSavepointReq
     if not session:
         raise HTTPException(status_code=404, detail="Reader session not found.")
     safe_session = _reader_refresh_session(session)
+    initial_narrator_voice_id = str((safe_session.get("castMemory") or {}).get("Narrator") or safe_session.get("defaultVoiceId") or "v22").strip() or "v22"
     cast_memory = dict(safe_session.get("castMemory") or {})
     if isinstance(payload.castOverrides, dict):
         for key, value in payload.castOverrides.items():
@@ -17013,7 +17949,10 @@ def reader_session_savepoint(session_id: str, payload: ReaderSessionSavepointReq
             safe_value = str(value or "").strip()
             if safe_key and safe_value:
                 cast_memory[safe_key] = safe_value
+    if str(payload.narratorVoiceId or "").strip():
+        cast_memory["Narrator"] = str(payload.narratorVoiceId or "").strip()
     safe_session["castMemory"] = cast_memory
+    safe_session["defaultVoiceId"] = str(cast_memory.get("Narrator") or safe_session.get("defaultVoiceId") or "v22").strip() or "v22"
     if str(payload.readingModeOverride or payload.directionOverride or "").strip():
         safe_session["readingMode"] = _reader_normalize_reading_mode(
             payload.readingModeOverride or payload.directionOverride,
@@ -17029,6 +17968,7 @@ def reader_session_savepoint(session_id: str, payload: ReaderSessionSavepointReq
     previous_target = _reader_normalize_language(safe_session.get("targetLanguage"), default=previous_source) or previous_source
     previous_tts_mode = _reader_normalize_tts_language_mode(safe_session.get("ttsLanguageMode"))
     previous_multi_speaker_enabled = _reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=True)
+    previous_audio_engine = _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd")
     if str(payload.targetLanguage or "").strip():
         safe_session["targetLanguage"] = _reader_normalize_language(payload.targetLanguage, default=previous_source) or previous_source
     if str(payload.pageViewMode or "").strip():
@@ -17043,36 +17983,61 @@ def reader_session_savepoint(session_id: str, payload: ReaderSessionSavepointReq
         safe_session["musicTrackId"] = str(payload.musicTrackId or "").strip()
     if payload.multiSpeakerEnabled is not None:
         safe_session["multiSpeakerEnabled"] = _reader_normalize_multi_speaker_enabled(payload.multiSpeakerEnabled, default=previous_multi_speaker_enabled)
+    if payload.voiceMode is not None:
+        safe_session["multiSpeakerEnabled"] = _reader_normalize_voice_mode(
+            payload.voiceMode,
+            default="multi" if previous_multi_speaker_enabled else "single",
+        ) == "multi"
+    safe_session["voiceMode"] = _reader_normalize_voice_mode(
+        payload.voiceMode,
+        default="multi" if _reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=True) else "single",
+    )
+    overrides_changed = False
+    if isinstance(payload.unitOverrides, dict):
+        safe_session, overrides_changed = _reader_apply_unit_overrides(safe_session, payload.unitOverrides)
+    if payload.audioEngine is not None:
+        safe_session["audioEngine"] = _reader_normalize_audio_engine(payload.audioEngine, default=previous_audio_engine)
+    resolved_audio_engine = _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd")
+    if resolved_audio_engine == "native_audio_dialog" and not VF_READER_NATIVE_AUDIO_ENABLED:
+        safe_session["audioEngineStatus"] = "unavailable"
+    elif resolved_audio_engine == "tts_hd":
+        safe_session["audioEngineStatus"] = "active"
+    else:
+        safe_session["audioEngineStatus"] = _reader_normalize_audio_engine_status(
+            safe_session.get("audioEngineStatus"),
+            default="active",
+        )
+    restore_payload = dict(payload.restoreState or {}) if isinstance(payload.restoreState, dict) else {}
+    savepoint_active_item_hint = restore_payload.get("activeItemIndex")
+    if savepoint_active_item_hint is None:
+        savepoint_active_item_hint = _reader_session_active_item_index(safe_session)
+    safe_session = _reader_apply_restore_state(
+        safe_session,
+        restore_payload if restore_payload else safe_session.get("restoreState"),
+        active_item_index=int(savepoint_active_item_hint),
+        active_unit_id=str(restore_payload.get("activeUnitId") or safe_session.get("activeUnitId") or ""),
+        viewport_anchor=str(restore_payload.get("viewportAnchor") or safe_session.get("viewportAnchor") or ""),
+    )
     if (
         _reader_normalize_language(safe_session.get("sourceLanguage"), default="en") != previous_source
         or _reader_normalize_language(safe_session.get("targetLanguage"), default=previous_target) != previous_target
         or _reader_normalize_tts_language_mode(safe_session.get("ttsLanguageMode")) != previous_tts_mode
         or _reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=previous_multi_speaker_enabled) != previous_multi_speaker_enabled
+        or str((safe_session.get("castMemory") or {}).get("Narrator") or safe_session.get("defaultVoiceId") or "v22").strip() != initial_narrator_voice_id
+        or _reader_normalize_audio_engine(safe_session.get("audioEngine"), default="tts_hd") != previous_audio_engine
+        or overrides_changed
     ):
         safe_session = _reader_reset_audio_schedule(safe_session)
         if normalize_reader_content_kind(safe_session.get("contentKind")) == "book":
             safe_session = _reader_schedule_text_window(safe_session, request)
         else:
             safe_session = _reader_schedule_panel_batch(safe_session, request)
-    safe_session = _reader_warm_translation_units(safe_session)
+    safe_session = _reader_recover_failed_native_jobs(_reader_warm_translation_units(safe_session), request)
     _reader_cast_memory_set(uid, str(safe_session.get("workKey") or ""), {"voices": cast_memory})
     _reader_progress_set(
         uid,
         str(safe_session.get("workKey") or ""),
-        {
-            "consumedChars": int(safe_session.get("consumedChars") or 0),
-            "currentPanelIndex": int(safe_session.get("currentPanelIndex") or 0),
-            "directionOverride": str(safe_session.get("direction") or ""),
-            "readingMode": str(safe_session.get("readingMode") or ""),
-            "autoAdvanceProfile": str(safe_session.get("autoAdvanceProfile") or "off"),
-            "musicTrackId": str(safe_session.get("musicTrackId") or "m_none"),
-            "sourceLanguage": str(safe_session.get("sourceLanguage") or "en"),
-            "targetLanguage": str(safe_session.get("targetLanguage") or safe_session.get("sourceLanguage") or "en"),
-            "pageViewMode": str(safe_session.get("pageViewMode") or "original"),
-            "ttsLanguageMode": str(safe_session.get("ttsLanguageMode") or "auto"),
-            "multiSpeakerEnabled": bool(_reader_normalize_multi_speaker_enabled(safe_session.get("multiSpeakerEnabled"), default=True)),
-            "voiceFallbacks": dict(safe_session.get("voiceFallbacks") or {}),
-        },
+        _reader_progress_payload_from_session(safe_session),
     )
     saved = _reader_session_set(safe_session)
     return JSONResponse({"ok": True, "session": _reader_session_public_view(saved)})
@@ -17163,19 +18128,7 @@ def reader_session_delete(session_id: str, request: Request) -> JSONResponse:
     _reader_progress_set(
         uid,
         str(safe_session.get("workKey") or ""),
-        {
-            "consumedChars": int(safe_session.get("consumedChars") or 0),
-            "currentPanelIndex": int(safe_session.get("currentPanelIndex") or 0),
-            "directionOverride": str(safe_session.get("direction") or ""),
-            "readingMode": str(safe_session.get("readingMode") or ""),
-            "autoAdvanceProfile": str(safe_session.get("autoAdvanceProfile") or "off"),
-            "musicTrackId": str(safe_session.get("musicTrackId") or "m_none"),
-            "sourceLanguage": str(safe_session.get("sourceLanguage") or "en"),
-            "targetLanguage": str(safe_session.get("targetLanguage") or safe_session.get("sourceLanguage") or "en"),
-            "pageViewMode": str(safe_session.get("pageViewMode") or "original"),
-            "ttsLanguageMode": str(safe_session.get("ttsLanguageMode") or "auto"),
-            "voiceFallbacks": dict(safe_session.get("voiceFallbacks") or {}),
-        },
+        _reader_progress_payload_from_session(safe_session),
     )
     for item in list(safe_session.get("windows") or []):
         job_id = str((item or {}).get("jobId") or "").strip()
@@ -17303,11 +18256,8 @@ def system_version() -> JSONResponse:
             "buildTime": APP_BUILD_TIME,
             "gitSha": _best_effort_git_sha(),
             "features": {
-                "dubbingPrepare": True,
                 "ttsSwitch": True,
                 "runtimeLogs": True,
-                "voiceConversionPolicy": True,
-                "llvcRuntime": True,
                 "firebaseAuth": True,
                 "stripeBilling": True,
                 "usageQuota": True,
@@ -21282,6 +22232,7 @@ def admin_gemini_pools_reload(request: Request) -> JSONResponse:
     if not key_pool and provider != SOURCE_POLICY_PROVIDER_VERTEX:
         raise HTTPException(status_code=400, detail="Gemini key pool is empty.")
     if key_pool:
+        BACKEND_GEMINI_ALLOCATOR.reset_rotation(next_index=0)
         BACKEND_GEMINI_ALLOCATOR.ensure_keys(key_pool)
     backend_snapshot = _backend_gemini_pool_snapshot()
     runtime_reload = _runtime_gemini_pool_reload()
@@ -21326,6 +22277,48 @@ def admin_gemini_pools_reload(request: Request) -> JSONResponse:
     )
 
 
+@app.post("/admin/gemini/pools/rotate")
+def admin_gemini_pools_rotate(
+    request: Request,
+    payload: Optional[GeminiApiPoolRotateRequest] = None,
+) -> JSONResponse:
+    actor_uid, actor = _require_permission(request, PERM_OPS_MUTATE)
+    _require_admin_mutation_unlock(request, expected_uid=actor_uid)
+    steps = max(1, int((payload.steps if payload is not None else 1) or 1))
+    rotation_payload = _rotate_gemini_free_pool_once(steps=steps)
+    _audit_append_event(
+        action="gemini_pools_rotate",
+        resource_type="gemini_pool",
+        resource_id="free",
+        after={
+            "ok": bool(rotation_payload.get("ok")),
+            "stepsApplied": int(((rotation_payload.get("rotation") or {}).get("stepsApplied") or 0)),
+            "storageMode": str(((rotation_payload.get("rotation") or {}).get("storageMode") or "")),
+        },
+        request=request,
+        actor_uid=actor_uid,
+        actor_role=str(actor.get("role") or ""),
+    )
+    _notification_emit_persisted(
+        actor_uid,
+        event_code="admin.pool.rotate.success" if bool(rotation_payload.get("ok")) else "admin.pool.rotate.failed",
+        title="Primary AI Pool Rotated" if bool(rotation_payload.get("ok")) else "Primary AI Pool Rotate Failed",
+        message=str(rotation_payload.get("detail") or "Gemini free pool rotated and reloaded.").strip()
+        or "Gemini free pool rotated and reloaded.",
+        details="\n".join(list(rotation_payload.get("warnings") or []))[:1200],
+        severity="success" if bool(rotation_payload.get("ok")) else "error",
+        category="system",
+        audience="admin",
+        entity_key="gemini_pool_free",
+        dedupe_key=f"admin.pool.rotate::{actor_uid}",
+        action_label="Open Admin",
+        action_target={"screen": "main", "tab": "ADMIN", "adminTab": "usage"},
+        email_eligible=False,
+        email_pref_key="emailAdminAlerts",
+    )
+    return JSONResponse(rotation_payload)
+
+
 @app.get("/admin/gemini/pools/usage")
 def admin_gemini_pools_usage(request: Request) -> JSONResponse:
     _require_permission(request, PERM_OPS_READ)
@@ -21350,6 +22343,15 @@ def admin_gemini_pool_status(request: Request) -> JSONResponse:
 def admin_gemini_pool_reload(request: Request) -> JSONResponse:
     # Legacy compatibility endpoint.
     return admin_gemini_pools_reload(request)
+
+
+@app.post("/admin/gemini/pool/rotate")
+def admin_gemini_pool_rotate(
+    request: Request,
+    payload: Optional[GeminiApiPoolRotateRequest] = None,
+) -> JSONResponse:
+    # Legacy compatibility endpoint.
+    return admin_gemini_pools_rotate(request=request, payload=payload)
 
 
 @app.get("/admin/alerts/policies")
@@ -22955,6 +23957,10 @@ _GEMINI_CAPACITY_PRESSURE_ERROR_CODES = {
 _GEMINI_UPSTREAM_TIMEOUT_ERROR_CODES = {
     "GEMINI_UPSTREAM_REQUEST_TIMEOUT",
 }
+_GEMINI_AUTO_ROTATE_ERROR_CODES = {
+    "GEMINI_UPSTREAM_MODEL_FAILED",
+    "GEMINI_UPSTREAM_REQUEST_TIMEOUT",
+}
 
 
 def _is_gemini_capacity_pressure_error(detail: Any) -> bool:
@@ -22969,6 +23975,140 @@ def _is_gemini_upstream_timeout_error(detail: Any) -> bool:
     if not code:
         return False
     return code in _GEMINI_UPSTREAM_TIMEOUT_ERROR_CODES
+
+
+def _is_gemini_auto_rotate_eligible_failure(engine: str, detail: Any) -> bool:
+    if not VF_GEMINI_AUTO_ROTATE_ON_POOL_EXHAUSTED:
+        return False
+    if not _is_gem_runtime_engine(engine):
+        return False
+    if not isinstance(detail, dict):
+        return False
+    if not bool(detail.get("poolExhausted")):
+        return False
+    code = str(extract_error_code(detail) or "").strip().upper()
+    if not code:
+        return False
+    return code in _GEMINI_AUTO_ROTATE_ERROR_CODES
+
+
+def _maybe_auto_rotate_gemini_pool_for_failure(
+    *,
+    engine: str,
+    detail: Any,
+    trace_id: str = "",
+    job_id: str = "",
+) -> dict[str, Any]:
+    if not _is_gemini_auto_rotate_eligible_failure(engine, detail):
+        return {"ok": False, "rotated": False, "reason": "not_eligible"}
+
+    now_ms = int(time.time() * 1000)
+    error_code = str(extract_error_code(detail) or "").strip().upper()
+    safe_trace_id = str(trace_id or "").strip()
+    safe_job_id = str(job_id or "").strip()
+
+    with _GEMINI_AUTO_ROTATE_LOCK:
+        last_rotated_at_ms = int(_GEMINI_AUTO_ROTATE_STATE.get("lastRotatedAtMs") or 0)
+        cooldown_remaining_ms = max(0, int(VF_GEMINI_AUTO_ROTATE_COOLDOWN_MS) - max(0, now_ms - last_rotated_at_ms))
+        if cooldown_remaining_ms > 0:
+            return {
+                "ok": False,
+                "rotated": False,
+                "reason": "cooldown_active",
+                "cooldownRemainingMs": cooldown_remaining_ms,
+                "lastRotation": dict(_GEMINI_AUTO_ROTATE_STATE),
+            }
+
+        try:
+            rotation_payload = _rotate_gemini_free_pool_once(steps=1)
+        except Exception as exc:  # noqa: BLE001
+            _GEMINI_AUTO_ROTATE_STATE.update(
+                {
+                    "lastRotatedAtMs": now_ms,
+                    "lastErrorCode": error_code,
+                    "lastTraceId": safe_trace_id,
+                    "lastJobId": safe_job_id,
+                    "lastRotationDetail": str(exc),
+                }
+            )
+            return {
+                "ok": False,
+                "rotated": False,
+                "reason": "rotation_failed",
+                "error": str(exc),
+                "lastRotation": dict(_GEMINI_AUTO_ROTATE_STATE),
+            }
+
+        rotation_meta = (
+            dict(rotation_payload.get("rotation") or {})
+            if isinstance(rotation_payload.get("rotation"), dict)
+            else {}
+        )
+        before_head = dict(rotation_meta.get("beforeHead") or {})
+        after_head = dict(rotation_meta.get("afterHead") or {})
+        detail_text = str(rotation_payload.get("detail") or "Gemini free pool rotated and reloaded.").strip()
+        _GEMINI_AUTO_ROTATE_STATE.update(
+            {
+                "lastRotatedAtMs": now_ms,
+                "lastErrorCode": error_code,
+                "lastTraceId": safe_trace_id,
+                "lastJobId": safe_job_id,
+                "lastBeforeFingerprint": str(before_head.get("fingerprint") or ""),
+                "lastAfterFingerprint": str(after_head.get("fingerprint") or ""),
+                "lastRotationDetail": detail_text,
+            }
+        )
+        return {
+            "ok": bool(rotation_payload.get("ok")),
+            "rotated": True,
+            "reason": "rotated",
+            "detail": detail_text,
+            "rotation": rotation_meta,
+            "warnings": list(rotation_payload.get("warnings") or []),
+            "lastRotation": dict(_GEMINI_AUTO_ROTATE_STATE),
+        }
+
+
+def _runtime_tts_request_with_gemini_failover(
+    method: str,
+    url: str,
+    *,
+    engine: str,
+    trace_id: str = "",
+    job_id: str = "",
+    timeout: Any = None,
+    **kwargs: Any,
+) -> requests.Response:
+    request_kwargs = dict(kwargs)
+    if timeout is not None:
+        request_kwargs["timeout"] = timeout
+
+    response = _runtime_http_request(method, url, **request_kwargs)
+    if response.ok:
+        return response
+
+    detail = _decode_runtime_error_detail(response)
+    rotation_result = _maybe_auto_rotate_gemini_pool_for_failure(
+        engine=engine,
+        detail=detail,
+        trace_id=trace_id,
+        job_id=job_id,
+    )
+    if not bool(rotation_result.get("rotated")):
+        return response
+
+    print(
+        (
+            "[gemini-auto-rotate] rotated free pool after pool exhaustion "
+            f"(engine={str(engine or '').strip().upper() or 'GEM'}, "
+            f"jobId={str(job_id or '').strip() or 'n/a'}, "
+            f"traceId={str(trace_id or '').strip() or 'n/a'}, "
+            f"errorCode={str(extract_error_code(detail) or '')}, "
+            f"detail={str(rotation_result.get('detail') or '').strip() or 'rotated'})"
+        ),
+        flush=True,
+    )
+    return _runtime_http_request(method, url, **request_kwargs)
 
 
 def _map_runtime_failure_status(engine: str, status_code: int, detail: Any) -> int:
@@ -23119,7 +24259,10 @@ def _tts_job_retry_backoff_ms(attempt: int) -> int:
 
 
 def _safe_tts_engine_name(engine: str) -> str:
-    normalized = _normalize_engine_name(str(engine or "GEM"))
+    try:
+        normalized = _normalize_engine_name(str(engine or "GEM"))
+    except Exception:
+        normalized = "GEM"
     return "KOKORO" if normalized == "KOKORO" else "GEM"
 
 
@@ -23129,9 +24272,7 @@ def _resolve_post_tts_disable_state(*, engine: str, requested_disable: Any) -> t
         return True, "disabled_for_kokoro"
     if bool(requested_disable):
         return True, "disabled_by_request"
-    if not VF_TTS_POST_LLVC_ENABLED:
-        return True, "disabled"
-    return False, ""
+    return True, "disabled"
 
 
 def _sample_stats(values: list[int]) -> dict[str, int]:
@@ -24610,9 +25751,12 @@ def _process_tts_job(job: dict[str, Any], worker_id: str) -> None:
                 )
                 chunk_started_ms = int(time.time() * 1000)
                 try:
-                    runtime_chunk_response = _runtime_http_request(
+                    runtime_chunk_response = _runtime_tts_request_with_gemini_failover(
                         "POST",
                         upstream_url,
+                        engine=engine,
+                        trace_id=trace_id,
+                        job_id=job_id,
                         json=chunk_payload,
                         timeout=VF_TTS_RUNTIME_TIMEOUT_SEC,
                     )
@@ -24699,40 +25843,8 @@ def _process_tts_job(job: dict[str, Any], worker_id: str) -> None:
                     return result
                 converted_audio = bytes(result.get("audio") or b"")
                 conversion_headers: dict[str, str] = {}
-                if VF_TTS_POST_LLVC_ENABLED and not post_tts_disable:
-                    conversion_started_ms = int(time.time() * 1000)
-                    try:
-                        llvc_audio, llvc_headers = _convert_tts_audio_with_llvc_runtime(
-                            audio_bytes=converted_audio,
-                            engine=engine,
-                            voice_id=voice_id,
-                            voice_name=voice_name or str((result.get("chunkPayload") or {}).get("voiceName") or ""),
-                            live_stream=True,
-                            multi_speaker=_payload_uses_multi_speaker(result.get("chunkPayload")),
-                        )
-                        conversion_elapsed_ms = max(0, int(time.time() * 1000) - conversion_started_ms)
-                        _record_tts_live_chunk_llvc_latency(elapsed_ms=conversion_elapsed_ms)
-                        if len(llvc_audio) < 100:
-                            raise RuntimeError("Converted live chunk is empty.")
-                        converted_audio = llvc_audio
-                        conversion_headers.update(llvc_headers)
-                    except Exception as exc:
-                        conversion_elapsed_ms = max(0, int(time.time() * 1000) - conversion_started_ms)
-                        _record_tts_live_chunk_llvc_latency(elapsed_ms=conversion_elapsed_ms)
-                        if VF_TTS_POST_LLVC_REQUIRED:
-                            return {
-                                "ok": False,
-                                "index": int(result.get("index") or 0),
-                                "status_code": 503,
-                                "error_tag": "post_tts_conversion_failed",
-                                "detail": _post_tts_conversion_failure_detail(
-                                    exc=exc,
-                                    trace_id=trace_id,
-                                    job_id=job_id,
-                                    chunk_index=int(result.get("index") or 0),
-                                ),
-                            }
-                        conversion_headers["x-vf-post-tts-conversion"] = _post_tts_conversion_bypass_status(exc)
+                if post_tts_disable:
+                    conversion_headers["x-vf-post-tts-conversion"] = post_tts_conversion_status or "disabled"
                 return {
                     **result,
                     "ok": True,
@@ -25032,9 +26144,12 @@ def _process_tts_job(job: dict[str, Any], worker_id: str) -> None:
 
         runtime_started = int(time.time() * 1000)
         try:
-            runtime_response = _runtime_http_request(
+            runtime_response = _runtime_tts_request_with_gemini_failover(
                 "POST",
                 upstream_url,
+                engine=engine,
+                trace_id=trace_id,
+                job_id=job_id,
                 json=upstream_payload,
                 timeout=VF_TTS_RUNTIME_TIMEOUT_SEC,
             )
@@ -25135,37 +26250,7 @@ def _process_tts_job(job: dict[str, Any], worker_id: str) -> None:
         )
         synthesized_audio_bytes = bytes(runtime_response.content or b"")
         post_conversion_headers: dict[str, str] = {}
-        if VF_TTS_POST_LLVC_ENABLED and not post_tts_disable:
-            try:
-                converted_audio_bytes, conversion_headers = _convert_tts_audio_with_llvc_runtime(
-                    audio_bytes=synthesized_audio_bytes,
-                    engine=engine,
-                    voice_id=voice_id,
-                    voice_name=voice_name or str(upstream_payload.get("voiceName") or ""),
-                    multi_speaker=_payload_uses_multi_speaker(upstream_payload),
-                )
-                if len(converted_audio_bytes) < 100:
-                    raise RuntimeError("Converted audio payload is empty.")
-                synthesized_audio_bytes = converted_audio_bytes
-                post_conversion_headers.update(conversion_headers)
-            except Exception as exc:
-                if VF_TTS_POST_LLVC_REQUIRED:
-                    detail = _post_tts_conversion_failure_detail(
-                        exc=exc,
-                        trace_id=trace_id,
-                        job_id=job_id,
-                    )
-                    _mark_job_failed_and_revert_usage(
-                        job_id=job_id,
-                        uid=uid,
-                        request_id=request_id,
-                        status_code=503,
-                        detail=detail,
-                            error_tag="post_tts_conversion_failed",
-                )
-                    return
-                post_conversion_headers["x-vf-post-tts-conversion"] = _post_tts_conversion_bypass_status(exc)
-        elif post_tts_conversion_status:
+        if post_tts_conversion_status:
             post_conversion_headers["x-vf-post-tts-conversion"] = post_tts_conversion_status
 
         quota_headers: dict[str, str] = {}
@@ -26039,6 +27124,252 @@ def tail_runtime_logs(
     )
 
 
+def _resolve_engine_status_selection(engine: str = "all") -> list[str]:
+    token = str(engine or "").strip()
+    if not token or token.lower() in {"all", "*"}:
+        return list(dict.fromkeys(TTS_ENGINE_HEALTH_URLS.keys()))
+    return [_normalize_engine_name(token)]
+
+
+def _ttl_for_tts_status_entry(entry: dict[str, Any]) -> int:
+    state = str(entry.get("state") or "").strip().lower()
+    ready = bool(entry.get("ready"))
+    if ready and state in {"online", "ready"}:
+        return TTS_STATUS_CACHE_READY_TTL_MS
+    if state == "online":
+        return TTS_STATUS_CACHE_READY_TTL_MS
+    return TTS_STATUS_CACHE_DEGRADED_TTL_MS
+
+
+def _is_tts_status_cache_fresh(cache_entry: Optional[dict[str, Any]], now_ms: int) -> bool:
+    if not isinstance(cache_entry, dict):
+        return False
+    fetched_at_ms = int(cache_entry.get("fetchedAtMs") or 0)
+    ttl_ms = int(cache_entry.get("ttlMs") or 0)
+    if fetched_at_ms <= 0 or ttl_ms <= 0:
+        return False
+    return (now_ms - fetched_at_ms) < ttl_ms
+
+
+def _invalidate_tts_status_cache(engine: Optional[str] = None) -> None:
+    with _TTS_STATUS_CACHE_LOCK:
+        if engine is None:
+            _TTS_STATUS_CACHE.clear()
+            return
+        normalized = _normalize_engine_name(engine)
+        _TTS_STATUS_CACHE.pop(normalized, None)
+
+
+def _engine_status_entry_uncached(engine: str) -> dict[str, Any]:
+    normalized_engine = _normalize_engine_name(engine)
+    health_url = str(TTS_ENGINE_HEALTH_URLS.get(normalized_engine) or "").strip()
+    runtime_url = health_url.rsplit("/health", 1)[0] if "/health" in health_url else _runtime_url_for_engine(normalized_engine)
+    capabilities_url = str(TTS_ENGINE_CAPABILITIES_URLS.get(normalized_engine) or f"{runtime_url}/v1/capabilities")
+    healthy, health_detail = _probe_runtime_health(health_url, timeout_sec=3.0)
+    capabilities = _probe_runtime_capabilities(normalized_engine, timeout_sec=3.0)
+    metadata = dict(capabilities.get("metadata") or {}) if isinstance(capabilities.get("metadata"), dict) else {}
+
+    ready = bool(capabilities.get("ready", False))
+    state = "online" if bool(healthy) else "offline"
+    detail = str(health_detail or ("Runtime online." if healthy else "Runtime offline.")).strip()
+
+    auth_mode = str(metadata.get("authMode") or "").strip().lower()
+    api_key_configured = metadata.get("apiKeyConfigured")
+    if _is_gem_runtime_engine(normalized_engine) and auth_mode == "gemini_api" and api_key_configured is False:
+        state = "not_configured"
+        ready = False
+        detail = "Gemini key pool is not configured."
+    elif bool(healthy) and not ready:
+        state = "warming"
+
+    return {
+        "engine": normalized_engine,
+        "runtimeUrl": runtime_url,
+        "healthUrl": health_url,
+        "capabilitiesUrl": capabilities_url,
+        "ready": ready,
+        "state": state,
+        "detail": detail,
+        "capabilities": capabilities,
+    }
+
+
+def _engine_status_entry(engine: str, *, force_refresh: bool = False) -> dict[str, Any]:
+    normalized_engine = _normalize_engine_name(engine)
+    now_ms = int(time.time() * 1000)
+    cache_key = normalized_engine
+    with _TTS_STATUS_CACHE_LOCK:
+        if not force_refresh:
+            cached = _TTS_STATUS_CACHE.get(cache_key)
+            if _is_tts_status_cache_fresh(cached, now_ms):
+                return dict(cached.get("payload") or {})
+        while cache_key in _TTS_STATUS_CACHE_INFLIGHT:
+            _TTS_STATUS_CACHE_LOCK.wait(timeout=3.5)
+            if force_refresh:
+                continue
+            cached = _TTS_STATUS_CACHE.get(cache_key)
+            if _is_tts_status_cache_fresh(cached, int(time.time() * 1000)):
+                return dict(cached.get("payload") or {})
+        _TTS_STATUS_CACHE_INFLIGHT.add(cache_key)
+
+    payload: dict[str, Any]
+    try:
+        payload = _engine_status_entry_uncached(normalized_engine)
+        ttl_ms = _ttl_for_tts_status_entry(payload)
+        with _TTS_STATUS_CACHE_LOCK:
+            _TTS_STATUS_CACHE[cache_key] = {
+                "payload": payload,
+                "fetchedAtMs": int(time.time() * 1000),
+                "ttlMs": ttl_ms,
+            }
+    finally:
+        with _TTS_STATUS_CACHE_LOCK:
+            _TTS_STATUS_CACHE_INFLIGHT.discard(cache_key)
+            _TTS_STATUS_CACHE_LOCK.notify_all()
+    return dict(payload)
+
+
+def _normalize_runtime_voice_entry(raw_voice: dict[str, Any]) -> dict[str, Any]:
+    voice_id = str(raw_voice.get("voice_id") or raw_voice.get("voiceId") or raw_voice.get("id") or raw_voice.get("voice") or "").strip()
+    if not voice_id:
+        return {}
+    voice_name = str(raw_voice.get("voice") or voice_id).strip() or voice_id
+    display_name = str(raw_voice.get("name") or voice_name).strip() or voice_name
+    language = str(raw_voice.get("language") or "en").strip() or "en"
+    gender = str(raw_voice.get("gender") or "unknown").strip() or "unknown"
+    accent = str(raw_voice.get("accent") or "").strip()
+    payload: dict[str, Any] = {
+        "voice_id": voice_id,
+        "voice": voice_name,
+        "name": display_name,
+        "language": language,
+        "gender": gender,
+    }
+    if accent:
+        payload["accent"] = accent
+    return payload
+
+
+def _gem_runtime_voice_catalog() -> list[dict[str, Any]]:
+    mapping = _load_voice_id_map()
+    engines = mapping.get("engines") if isinstance(mapping.get("engines"), dict) else {}
+    gem_payload = engines.get("GEM") if isinstance(engines.get("GEM"), dict) else {}
+    runtime_voices = gem_payload.get("runtimeVoices") if isinstance(gem_payload.get("runtimeVoices"), list) else []
+    normalized: list[dict[str, Any]] = []
+    for item in runtime_voices:
+        if not isinstance(item, dict):
+            continue
+        normalized_row = _normalize_runtime_voice_entry(item)
+        if not normalized_row:
+            continue
+        normalized.append(normalized_row)
+
+    if not normalized:
+        normalized = [
+            {"voice_id": "Fenrir", "voice": "Fenrir", "name": "Fenrir", "language": "en", "gender": "male"},
+            {"voice_id": "Kore", "voice": "Kore", "name": "Kore", "language": "en", "gender": "female"},
+            {"voice_id": "Achernar", "voice": "Achernar", "name": "Achernar", "language": "en", "gender": "female"},
+            {"voice_id": "Charon", "voice": "Charon", "name": "Charon", "language": "en", "gender": "male"},
+        ]
+
+    decorated: list[dict[str, Any]] = []
+    for row in normalized:
+        voice_id = str(row.get("voice_id") or "").strip()
+        base = _annotate_voice_access_fields("GEM", row)
+        decorated.append(_apply_mapped_voice_fields("GEM", voice_id, base))
+    return decorated
+
+
+def _kokoro_runtime_voice_catalog() -> list[dict[str, Any]]:
+    runtime_voices: list[dict[str, Any]] = []
+    url = f"{KOKORO_RUNTIME_URL}/v1/voices"
+    try:
+        response = _runtime_http_request(
+            "GET",
+            url,
+            timeout=4,
+            headers={"ngrok-skip-browser-warning": "true"},
+        )
+        if bool(getattr(response, "ok", False)):
+            payload = response.json()
+            voices_payload = payload.get("voices") if isinstance(payload, dict) else []
+            if isinstance(voices_payload, list):
+                runtime_voices = [item for item in voices_payload if isinstance(item, dict)]
+    except Exception:
+        runtime_voices = []
+
+    if not runtime_voices:
+        mapping = _load_voice_id_map()
+        engines = mapping.get("engines") if isinstance(mapping.get("engines"), dict) else {}
+        kokoro_payload = engines.get("KOKORO") if isinstance(engines.get("KOKORO"), dict) else {}
+        fallback_voices = kokoro_payload.get("runtimeVoices") if isinstance(kokoro_payload.get("runtimeVoices"), list) else []
+        runtime_voices = [item for item in fallback_voices if isinstance(item, dict)]
+
+    normalized: list[dict[str, Any]] = []
+    for item in runtime_voices:
+        row = _normalize_runtime_voice_entry(item)
+        if not row:
+            continue
+        normalized.append(_annotate_voice_access_fields("KOKORO", row))
+    return normalized
+
+
+@app.get("/tts/engines/status")
+def tts_engines_status(engine: str = Query("all"), force_refresh: bool = Query(False, alias="force")) -> JSONResponse:
+    selected = _resolve_engine_status_selection(engine)
+    engines_payload = {
+        item: _engine_status_entry(item, force_refresh=bool(force_refresh))
+        for item in selected
+    }
+    return JSONResponse(
+        {
+            "ok": True,
+            "requestedEngine": str(engine or "all"),
+            "engines": engines_payload,
+            "generatedAtMs": int(time.time() * 1000),
+        }
+    )
+
+
+@app.get("/tts/engines/capabilities")
+def tts_engines_capabilities(engine: str = Query("all"), force_refresh: bool = Query(False, alias="force")) -> JSONResponse:
+    selected = _resolve_engine_status_selection(engine)
+    payload = {
+        item: dict(_engine_status_entry(item, force_refresh=bool(force_refresh)).get("capabilities") or {})
+        for item in selected
+    }
+    return JSONResponse(
+        {
+            "ok": True,
+            "requestedEngine": str(engine or "all"),
+            "engines": payload,
+            "generatedAtMs": int(time.time() * 1000),
+        }
+    )
+
+
+@app.get("/tts/engines/voices")
+def tts_engines_voices(engine: str = Query("GEM")) -> JSONResponse:
+    normalized_engine = _normalize_engine_name(engine)
+    if normalized_engine == "KOKORO":
+        voices = _kokoro_runtime_voice_catalog()
+    else:
+        voices = _gem_runtime_voice_catalog()
+    return JSONResponse(
+        {
+            "ok": True,
+            "engine": normalized_engine,
+            "voices": voices,
+            "generatedAtMs": int(time.time() * 1000),
+        }
+    )
+
+
+@app.get("/tts/voice-mapping/catalog")
+def tts_voice_mapping_catalog() -> JSONResponse:
+    return JSONResponse(_voice_mapping_catalog_payload())
+
+
 @app.post("/tts/engines/switch", response_model=TtsEngineSwitchResponse)
 def switch_tts_engine(payload: SwitchTtsEngineRequest, request: Request) -> JSONResponse:
     actor_uid, actor = _require_permission(request, PERM_OPS_MUTATE)
@@ -26046,6 +27377,7 @@ def switch_tts_engine(payload: SwitchTtsEngineRequest, request: Request) -> JSON
     try:
         engine = _normalize_engine_name(payload.engine)
         effective_gpu_mode = _effective_tts_gpu_mode(engine, payload.gpu)
+        _invalidate_tts_status_cache()
         health_url = TTS_ENGINE_HEALTH_URLS[engine]
         already_online, online_detail = _probe_runtime_health(health_url)
         if already_online:
@@ -26064,6 +27396,7 @@ def switch_tts_engine(payload: SwitchTtsEngineRequest, request: Request) -> JSON
 
         command_output = _run_tts_switch_with_retry(engine, effective_gpu_mode, retries=2, keep_others=True)
         is_online, detail = _probe_runtime_health(health_url)
+        _invalidate_tts_status_cache()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -26092,2647 +27425,6 @@ def switch_tts_engine(payload: SwitchTtsEngineRequest, request: Request) -> JSON
         actor_role=str(actor.get("role") or ""),
     )
     return JSONResponse(response_payload)
-
-
-@app.post("/audio/extract-from-video")
-async def extract_audio_from_video(
-    file: UploadFile = File(...),
-) -> FileResponse:
-    """
-    Extract audio stream from a video file and return as WAV format.
-    Handles all video formats that FFmpeg supports (MP4, WebM, MKV, etc.).
-    """
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Filename is required.")
-    
-    content_type = str(file.content_type or "").strip().lower()
-    if not any(x in content_type for x in ["video/", "application/octet-stream"]):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Expected video file, got {content_type or 'unknown type'}. Supported: MP4, WebM, MKV, AVI, MOV, FLV, WMV, etc."
-        )
-
-    # Save uploaded video to temporary file
-    temp_dir = tempfile.mkdtemp(prefix="audio_extract_")
-    input_path = Path(temp_dir) / _safe_upload_name(file.filename, "video_input.mp4")
-    
-    try:
-        written_bytes = await _write_upload_file_chunked(
-            file,
-            input_path,
-            max_bytes=500 * 1024 * 1024,
-        )
-        if written_bytes <= 0:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        
-        # Verify file is readable by FFmpeg
-        if not input_path.exists() or input_path.stat().st_size == 0:
-            raise RuntimeError("Failed to write temporary video file.")
-        
-        # Extract audio to WAV format using FFmpeg
-        output_path = input_path.with_suffix(".wav")
-        _convert_media_to_wav(
-            str(input_path),
-            str(output_path),
-            sample_rate=44100,
-            channels=1,
-        )
-        
-        if not output_path.exists():
-            raise RuntimeError("FFmpeg failed to extract audio from video.")
-        
-        # Stream WAV file back to client
-        return FileResponse(
-            path=output_path,
-            media_type="audio/wav",
-            filename="extracted_audio.wav",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-        )
-    except Exception as exc:
-        _cleanup_paths(str(input_path), str(output_path) if 'output_path' in locals() else "")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to extract audio from video: {str(exc)}"
-        ) from exc
-    finally:
-        # Cleanup temporary directory (files will be cleaned up when response is sent)
-        try:
-            import atexit
-            atexit.register(lambda: shutil.rmtree(temp_dir, ignore_errors=True))
-        except Exception:
-            pass
-
-
-@app.post("/services/dubbing/prepare")
-def prepare_dubbing_services(payload: PrepareDubbingServicesRequest, request: Request) -> JSONResponse:
-    actor_uid, actor = _require_permission(request, PERM_OPS_MUTATE)
-    _require_admin_mutation_unlock(request, expected_uid=actor_uid)
-    engines = ["GEM", "KOKORO"]
-    results: list[dict[str, Any]] = []
-    overall_ok = True
-    any_starting = False
-    trace_id = uuid.uuid4().hex[:10]
-    print(f"[dubbing.prepare:{trace_id}] start requested_gpu={payload.gpu}")
-
-    for engine in engines:
-        health_url = TTS_ENGINE_HEALTH_URLS[engine]
-        attempted_switch = False
-        command_output = ""
-        waited_ms = 0
-        effective_gpu_mode = _effective_tts_gpu_mode(engine, payload.gpu)
-        try:
-            online, detail = _probe_runtime_health(health_url, timeout_sec=2.5)
-            state = "online" if online else "starting"
-            if not online:
-                attempted_switch = True
-                command_output = _run_tts_switch_with_retry(
-                    engine,
-                    effective_gpu_mode,
-                    retries=2,
-                    keep_others=True,
-                )
-                wait_budget = DUBBING_PREPARE_ENGINE_WAIT_MS.get(engine, 20_000)
-                online, detail, waited_ms = _wait_for_runtime_online(
-                    health_url,
-                    timeout_ms=wait_budget,
-                )
-                state = "online" if online else "starting"
-                if not online:
-                    any_starting = True
-                    if not detail:
-                        detail = "Runtime is still starting."
-
-            item_ok = state != "failed"
-            results.append(
-                {
-                    "engine": engine,
-                    "ok": bool(item_ok),
-                    "state": state,
-                    "detail": detail if detail else "Runtime online",
-                    "healthUrl": health_url,
-                    "commandOutput": command_output[-500:],
-                    "attemptedSwitch": attempted_switch,
-                    "waitedMs": waited_ms,
-                }
-            )
-            print(
-                f"[dubbing.prepare:{trace_id}] {engine} state={state} attempted_switch={attempted_switch} waited_ms={waited_ms} detail={detail}"
-            )
-        except Exception as exc:
-            overall_ok = False
-            results.append(
-                {
-                    "engine": engine,
-                    "ok": False,
-                    "state": "failed",
-                    "detail": str(exc),
-                    "healthUrl": health_url,
-                    "commandOutput": command_output[-500:],
-                    "attemptedSwitch": attempted_switch,
-                    "waitedMs": waited_ms,
-                }
-            )
-            print(f"[dubbing.prepare:{trace_id}] {engine} state=failed detail={exc}")
-
-    if any(item.get("state") == "failed" for item in results):
-        overall_ok = False
-
-    print(f"[dubbing.prepare:{trace_id}] done ok={overall_ok}")
-    if overall_ok and any_starting:
-        message = "Dubbing services are starting. Please wait a moment."
-    elif overall_ok:
-        message = "Dubbing services are ready."
-    else:
-        message = "Some dubbing services failed to start."
-    response_payload = {
-        "ok": overall_ok,
-        "services": results,
-        "message": message,
-        "traceId": trace_id,
-    }
-    _audit_append_event(
-        action="dubbing_prepare_services",
-        resource_type="runtime",
-        resource_id="dubbing",
-        after={"ok": bool(overall_ok), "serviceCount": len(results)},
-        request=request,
-        actor_uid=actor_uid,
-        actor_role=str(actor.get("role") or ""),
-    )
-    return JSONResponse(response_payload)
-
-
-@app.get("/tts/engines/capabilities", response_model=TtsEngineCapabilitiesResponse)
-def tts_engines_capabilities() -> JSONResponse:
-    payload: dict[str, Any] = {}
-    for engine in TTS_ENGINE_KEYS:
-        engine_payload = _probe_runtime_capabilities(engine, timeout_sec=3.2)
-        engine_payload["displayName"] = _engine_display_name(engine)
-        payload[engine] = engine_payload
-
-    conversion_adapters = {
-        "VOICE_TRANSFER": llvc_adapter,
-    }
-    conversion_payload: dict[str, Any] = {}
-    for key, adapter in conversion_adapters.items():
-        healthy, detail = adapter.health()
-        conversion_payload[key] = {
-            "healthy": bool(healthy),
-            "detail": detail,
-            "supportsOneShotClone": bool(adapter.supports_one_shot_clone),
-            "supportsRealtime": bool(adapter.supports_realtime),
-            "recommendedUseCases": list(adapter.recommended_use_cases),
-        }
-
-    return JSONResponse(
-        {
-            "ok": True,
-            "engines": payload,
-            "voiceConversion": conversion_payload,
-            "fetchedAt": datetime.now(timezone.utc).isoformat(),
-        }
-    )
-
-
-@app.get("/tts/engines/status", response_model=TtsEngineStatusResponse)
-def tts_engines_status(engine: Optional[str] = Query(None)) -> JSONResponse:
-    if engine is not None and str(engine).strip():
-        selected_engines = [_normalize_engine_name(str(engine))]
-    else:
-        selected_engines = list(TTS_ENGINE_KEYS)
-
-    items: dict[str, dict[str, Any]] = {}
-    for normalized_engine in selected_engines:
-        health_url = TTS_ENGINE_HEALTH_URLS[normalized_engine]
-        runtime_url = _runtime_url_for_engine(normalized_engine)
-        online, detail = _probe_runtime_health(health_url)
-        capability_payload = _probe_runtime_capabilities(normalized_engine, timeout_sec=2.2)
-        ready = bool(capability_payload.get("ready")) if isinstance(capability_payload, dict) else bool(online)
-        not_configured_detail = _runtime_not_configured_detail(normalized_engine, capability_payload)
-        if not_configured_detail:
-            ready = False
-
-        if not_configured_detail:
-            state = "not_configured"
-        elif online and ready:
-            state = "online"
-        elif online:
-            state = "starting"
-        else:
-            state = "offline"
-
-        runtime_detail = str(detail or "").strip() or ("Runtime online" if state == "online" else "Runtime offline")
-        if not_configured_detail:
-            runtime_detail = not_configured_detail
-        if _is_gem_runtime_engine(normalized_engine) and isinstance(capability_payload, dict):
-            metadata = capability_payload.get("metadata")
-            if isinstance(metadata, dict):
-                probe_error = str(metadata.get("capabilityProbeError") or "").strip()
-                if state != "online" and probe_error:
-                    runtime_detail = probe_error
-
-        items[normalized_engine] = {
-            "engine": normalized_engine,
-            "state": state,
-            "detail": runtime_detail,
-            "ready": ready,
-            "healthUrl": health_url,
-            "runtimeUrl": runtime_url,
-        }
-
-    return JSONResponse(
-        {
-            "ok": all(str(item.get("state") or "") != "offline" for item in items.values()),
-            "engines": items,
-            "fetchedAt": datetime.now(timezone.utc).isoformat(),
-        }
-    )
-
-
-@app.get("/tts/engines/voices", response_model=TtsEngineVoicesResponse)
-def tts_engines_voices(engine: str = Query("KOKORO")) -> JSONResponse:
-    normalized_engine = _normalize_engine_name(engine)
-    voices = _fetch_runtime_voices(normalized_engine)
-    return JSONResponse(
-        {
-            "ok": True,
-            "engine": normalized_engine,
-            "voices": voices,
-            "fetchedAt": datetime.now(timezone.utc).isoformat(),
-        }
-    )
-
-
-@app.get("/tts/voice-profiles/{profile_id}/reference")
-def tts_voice_profile_reference(profile_id: str) -> FileResponse:
-    safe_profile_id = str(profile_id or "").strip()
-    if not safe_profile_id:
-        raise HTTPException(status_code=404, detail="Profile not found")
-
-    profile = _profile_index().get(safe_profile_id)
-    if not isinstance(profile, dict):
-        raise HTTPException(status_code=404, detail="Profile not found")
-
-    resolved_path, _, exists = _resolve_profile_reference_path(profile)
-    if not resolved_path or not exists:
-        raise HTTPException(status_code=404, detail="Reference audio not found")
-
-    media_type, _ = mimetypes.guess_type(str(resolved_path))
-    suffix = resolved_path.suffix or ".wav"
-    return FileResponse(
-        str(resolved_path),
-        media_type=media_type or "audio/wav",
-        filename=f"{safe_profile_id}{suffix}",
-    )
-
-
-@app.get("/tts/voice-mapping/catalog")
-def tts_voice_mapping_catalog() -> JSONResponse:
-    return JSONResponse(_voice_mapping_catalog_payload())
-
-
-def _update_dubbing_job(job_id: str, **updates: Any) -> None:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            return
-        job.update(updates)
-        job["updatedAt"] = int(time.time() * 1000)
-
-
-def _append_dubbing_log(job_id: str, message: str) -> None:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            return
-        logs = job.setdefault("logs", [])
-        logs.append({"ts": int(time.time() * 1000), "message": message})
-        if len(logs) > 400:
-            del logs[:-400]
-
-
-def _is_job_cancelled(job_id: str) -> bool:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            return True
-        return bool(job.get("cancelRequested"))
-
-
-def _resolve_voice_id(engine: str, voice_map: dict[str, str], speaker: str) -> str:
-    if speaker in voice_map:
-        return voice_map[speaker]
-    if "default" in voice_map:
-        return voice_map["default"]
-    if engine == "KOKORO":
-        return "hf_alpha"
-    return "achernar"
-
-
-def _fetch_runtime_voice_ids(engine: str) -> list[str]:
-    if engine == "KOKORO":
-        base_url = KOKORO_RUNTIME_URL
-    else:
-        return []
-    try:
-        response = requests.get(f"{base_url}/v1/voices", timeout=15)
-        if not response.ok:
-            return []
-        payload = response.json()
-        voices = payload.get("voices") if isinstance(payload, dict) else payload
-        if not isinstance(voices, list):
-            return []
-        ids: list[str] = []
-        for voice in voices:
-            if not isinstance(voice, dict):
-                continue
-            voice_id = str(voice.get("voice_id") or voice.get("id") or "").strip()
-            if voice_id:
-                ids.append(voice_id)
-        return ids
-    except Exception:
-        return []
-
-
-def _fetch_runtime_voices(engine: str) -> list[dict[str, Any]]:
-    normalized_engine = _normalize_engine_name(engine)
-    if _is_gem_runtime_engine(normalized_engine):
-        mapping = _load_voice_id_map()
-        engines = mapping.get("engines") if isinstance(mapping.get("engines"), dict) else {}
-        engine_payload = engines.get("GEM") if isinstance(engines.get("GEM"), dict) else {}
-        runtime_voices = engine_payload.get("runtimeVoices") if isinstance(engine_payload.get("runtimeVoices"), list) else []
-        normalized: list[dict[str, Any]] = []
-        for item in runtime_voices:
-            if not isinstance(item, dict):
-                continue
-            voice_id = str(item.get("voice_id") or item.get("id") or "").strip()
-            if not voice_id:
-                continue
-            entry = {
-                "voice_id": voice_id,
-                "voice": str(item.get("voice") or item.get("runtimeVoice") or voice_id).strip() or voice_id,
-                "name": str(item.get("name") or voice_id).strip() or voice_id,
-                "language": str(item.get("language") or "multilingual"),
-                "gender": str(item.get("gender") or "unknown"),
-                "source": str(item.get("source") or "voice-map"),
-            }
-            mapped_entry = _apply_mapped_voice_fields("GEM", voice_id, entry)
-            normalized.append(_annotate_voice_access_fields(normalized_engine, mapped_entry))
-        if normalized:
-            return normalized
-
-        # Fallback for boot without mapping files.
-        fallback = {
-            "voice_id": "v1",
-            "voice": "Fenrir",
-            "name": "Voice 1",
-            "language": "multilingual",
-            "gender": "unknown",
-            "source": "gateway-fallback",
-        }
-        mapped_fallback = _apply_mapped_voice_fields("GEM", "v1", fallback)
-        return [_annotate_voice_access_fields(normalized_engine, mapped_fallback)]
-
-    base_url = KOKORO_RUNTIME_URL
-    try:
-        response = _runtime_http_request("GET", f"{base_url}/v1/voices", timeout=15)
-        if not response.ok:
-            return []
-        payload = response.json()
-        voices = payload.get("voices") if isinstance(payload, dict) else payload
-        if not isinstance(voices, list):
-            return []
-        normalized: list[dict[str, Any]] = []
-        for idx, voice in enumerate(voices):
-            if not isinstance(voice, dict):
-                continue
-            voice_id = str(voice.get("voice_id") or voice.get("id") or "").strip()
-            if not voice_id:
-                voice_id = f"voice_{idx}"
-            name = str(voice.get("name") or voice.get("voice") or voice_id).strip() or voice_id
-            normalized.append(
-                _annotate_voice_access_fields(
-                    normalized_engine,
-                    _apply_mapped_voice_fields(
-                        normalized_engine,
-                        voice_id,
-                        {
-                            "voice_id": voice_id,
-                            "voice": str(voice.get("voice") or voice_id).strip() or voice_id,
-                            "name": name,
-                            "language": str(voice.get("language") or "unknown"),
-                            "accent": str(voice.get("accent") or "Unknown").strip() or "Unknown",
-                            "gender": str(voice.get("gender") or "unknown"),
-                            "source": str(voice.get("source") or "runtime"),
-                        },
-                        preserve_runtime_identity=True,
-                    ),
-                )
-            )
-        return normalized
-    except Exception:
-        return []
-
-
-def _resolve_runtime_voice_id(engine: str, preferred_id: str) -> str:
-    voice_ids = _fetch_runtime_voice_ids(engine)
-    if not voice_ids:
-        return preferred_id
-    if preferred_id in voice_ids:
-        return preferred_id
-    return voice_ids[0]
-
-
-def _synthesize_runtime_tts(
-    engine: str,
-    text: str,
-    voice_id: str,
-    language: str,
-    emotion: Optional[str],
-    style: Optional[str],
-    emotion_strength: Optional[float],
-    trace_id: str,
-) -> tuple[Any, int]:
-    if engine == "KOKORO":
-        payload = {
-            "text": text,
-            "voiceId": voice_id,
-            "voice_id": voice_id,
-            "language": language or "auto",
-            "emotion": emotion,
-            "style": style,
-            "speed": 1.0,
-            "trace_id": trace_id,
-        }
-        response = _runtime_http_request(
-            "POST",
-            f"{KOKORO_RUNTIME_URL}/synthesize",
-            json=payload,
-            timeout=min(VF_TTS_RUNTIME_TIMEOUT_SEC, 120),
-        )
-    else:
-        payload = {
-            "text": text,
-            "voiceName": voice_id,
-            "voice_id": voice_id,
-            "language": language or "auto",
-            "emotion": emotion,
-            "style": style,
-            "speed": 1.0,
-            "trace_id": trace_id,
-        }
-        response = _runtime_http_request(
-            "POST",
-            f"{GEMINI_RUNTIME_URL}/synthesize",
-            json=payload,
-            timeout=min(VF_TTS_RUNTIME_TIMEOUT_SEC, 120),
-        )
-
-    if not response.ok:
-        raise RuntimeError(f"{engine} runtime failed: {response.status_code} {response.text[:160]}")
-
-    import soundfile as sf  # type: ignore
-
-    audio, sr = sf.read(BytesIO(response.content))
-    if hasattr(audio, "ndim") and audio.ndim > 1:
-        audio = audio.mean(axis=1)
-    return audio, sr
-
-
-def _build_alignment_score(target_sec: float, actual_sec: float) -> float:
-    if target_sec <= 0:
-        return 0.0
-    diff = abs(target_sec - actual_sec)
-    return max(0.0, 1.0 - (diff / target_sec))
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _safe_sha256(path: Path) -> Optional[str]:
-    if not path.exists() or not path.is_file():
-        return None
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1_048_576), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _load_video_pipeline_asset_sources() -> list[dict[str, Any]]:
-    try:
-        if not VIDEO_PIPELINE_ASSET_SOURCE_MANIFEST.exists():
-            return []
-        payload = json.loads(VIDEO_PIPELINE_ASSET_SOURCE_MANIFEST.read_text(encoding="utf-8-sig"))
-        rows = payload.get("assets") if isinstance(payload, dict) else []
-        if not isinstance(rows, list):
-            return []
-        output: list[dict[str, Any]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            output.append(dict(row))
-        return output
-    except Exception:
-        return []
-
-
-def _video_pipeline_assets_status() -> dict[str, Any]:
-    entries = _load_video_pipeline_asset_sources()
-    rows: list[dict[str, Any]] = []
-    required_missing: list[str] = []
-    optional_missing: list[str] = []
-
-    for entry in entries:
-        asset_id = str(entry.get("id") or "").strip()
-        output_rel = str(entry.get("outputPath") or "").strip().replace("\\", "/").lstrip("/")
-        if not asset_id or not output_rel:
-            continue
-        required = bool(entry.get("required", True))
-        target = (APP_ROOT / output_rel).resolve()
-        exists = target.exists()
-        row = {
-            "id": asset_id,
-            "required": required,
-            "path": str(target),
-            "exists": exists,
-        }
-        rows.append(row)
-        if exists:
-            continue
-        if required:
-            required_missing.append(asset_id)
-        else:
-            optional_missing.append(asset_id)
-
-    return {
-        "manifestPath": str(VIDEO_PIPELINE_ASSET_SOURCE_MANIFEST),
-        "downloadManifestPath": str(VIDEO_PIPELINE_ASSET_DOWNLOAD_MANIFEST),
-        "requiredMissing": required_missing,
-        "optionalMissing": optional_missing,
-        "ready": len(required_missing) == 0,
-        "assets": rows,
-    }
-
-
-def _extract_phase_error_code(exc: Exception) -> str:
-    raw = str(exc or "").strip()
-    if not raw.startswith("phase_failed:"):
-        return "STAGE_FAILED"
-    try:
-        _, phase, _reason = raw.split(":", 2)
-    except Exception:
-        return "STAGE_FAILED"
-    token = re.sub(r"[^A-Za-z0-9]+", "_", str(phase or "").strip()).strip("_").upper()
-    if not token:
-        return "STAGE_FAILED"
-    return f"PHASE_FAILED_{token}"
-
-
-def _normalize_json_diagnostics(raw: Any, *, limit: int = 24) -> list[dict[str, Any]]:
-    rows = raw if isinstance(raw, list) else []
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if len(out) >= max(1, int(limit)):
-            break
-        snippet = str(row.get("snippet") or "").strip().replace("\r", " ").replace("\n", " ")
-        if len(snippet) > 240:
-            snippet = snippet[:240].rstrip()
-        out.append(
-            {
-                "stage": str(row.get("stage") or "unknown").strip() or "unknown",
-                "attempt": max(0, int(row.get("attempt") or 0)),
-                "repaired": bool(row.get("repaired")),
-                "errorKind": str(row.get("errorKind") or "").strip(),
-                "snippet": snippet,
-            }
-        )
-    return out
-
-
-def _extract_json_diagnostics_from_exception(exc: Exception) -> list[dict[str, Any]]:
-    try:
-        raw = getattr(exc, "json_diagnostics", None)
-    except Exception:
-        raw = None
-    return _normalize_json_diagnostics(raw)
-
-
-def _runtime_online(url: str) -> bool:
-    try:
-        response = requests.get(f"{url.rstrip('/')}/health", timeout=4)
-        return bool(response.ok)
-    except Exception:
-        return False
-
-
-def _select_voice_for_engine(engine: str, requested: str = "") -> Optional[str]:
-    if engine == "KOKORO":
-        voices = _fetch_runtime_voice_ids("KOKORO")
-        if requested and requested in voices:
-            return requested
-        if voices:
-            return voices[0]
-        return "hf_alpha"
-    if _is_gem_runtime_engine(engine):
-        token = str(requested or "").strip()
-        if token.lower() == "alloy":
-            return "achernar"
-        return token or "achernar"
-    return None
-
-
-def _looks_hindi_speaker_hint(speaker: str) -> bool:
-    token = str(speaker or "").strip().lower()
-    if not token:
-        return False
-    return bool(re.search(r"(hi|hindi|india|bharat)", token))
-
-
-def _auto_route_dubbing_voices(
-    *,
-    preferred_map: dict[str, str],
-    speakers: list[str],
-    tts_route: str = "auto",
-) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    route = str(tts_route or "").strip().lower()
-    if route not in {"auto", "gem_only", "kokoro_only"}:
-        route = "auto"
-    routes: list[dict[str, Any]] = []
-    chosen_map: dict[str, str] = {}
-    unique_speakers = speakers or ["SPEAKER_00"]
-
-    for speaker in unique_speakers:
-        preferred = preferred_map.get(speaker) or preferred_map.get("default") or ""
-        if route == "gem_only":
-            runtime_order = [("GEM", GEMINI_RUNTIME_URL)]
-        elif route == "kokoro_only":
-            runtime_order = [("KOKORO", KOKORO_RUNTIME_URL)]
-        else:
-            if _looks_hindi_speaker_hint(speaker):
-                runtime_order = [("KOKORO", KOKORO_RUNTIME_URL), ("GEM", GEMINI_RUNTIME_URL)]
-            else:
-                runtime_order = [("GEM", GEMINI_RUNTIME_URL), ("KOKORO", KOKORO_RUNTIME_URL)]
-        selected_engine = None
-        selected_voice = None
-        for engine, url in runtime_order:
-            if not _runtime_online(url):
-                routes.append(
-                    {
-                        "speaker": speaker,
-                        "engine": engine,
-                        "status": "offline",
-                        "voiceId": None,
-                    }
-                )
-                continue
-            voice_id = _select_voice_for_engine(engine, preferred)
-            if voice_id:
-                selected_engine = engine
-                selected_voice = voice_id
-                routes.append(
-                    {
-                        "speaker": speaker,
-                        "engine": engine,
-                        "status": "selected",
-                        "voiceId": voice_id,
-                    }
-                )
-                break
-            routes.append(
-                {
-                    "speaker": speaker,
-                    "engine": engine,
-                    "status": "no_voice",
-                    "voiceId": None,
-                }
-            )
-
-        if selected_voice:
-            chosen_map[speaker] = selected_voice
-        if selected_engine is None:
-            default_voice = "achernar" if route == "gem_only" else "hf_alpha"
-            chosen_map[speaker] = preferred or default_voice
-
-    if "default" not in chosen_map:
-        fallback_default = "achernar" if route == "gem_only" else "hf_alpha"
-        chosen_map["default"] = preferred_map.get("default") or next(iter(chosen_map.values()), fallback_default)
-    return chosen_map, routes
-
-
-def _default_engine_for_tts_route(tts_route: str) -> str:
-    route = str(tts_route or "").strip().lower()
-    if route == "kokoro_only":
-        return "KOKORO"
-    return "GEM"
-
-
-def _resolve_engine_executed_from_requests(tts_requests: list[dict[str, Any]]) -> str:
-    counts: dict[str, int] = {"GEM": 0, "GOOD": 0, "NEURAL2": 0, "KOKORO": 0}
-    first_seen = ""
-    for request_item in tts_requests:
-        raw_engine = str(request_item.get("engine") or "").strip()
-        if not raw_engine:
-            continue
-        try:
-            engine = _normalize_engine_name(raw_engine)
-        except Exception:
-            continue
-        if engine not in counts:
-            continue
-        counts[engine] += 1
-        if not first_seen:
-            first_seen = engine
-
-    total = sum(counts.values())
-    if total <= 0:
-        return "GEM"
-    max_count = max(counts.values())
-    winners = [engine for engine, count in counts.items() if count == max_count]
-    if len(winners) > 1 and first_seen:
-        return first_seen
-    return winners[0] if winners else "GEM"
-
-
-def _build_dubbing_output_files(result: dict[str, Any]) -> dict[str, Any]:
-    final_video = Path(str(result.get("dubbed_video_final") or ""))
-    final_audio = Path(str(result.get("dubbed_audio") or ""))
-    payload: dict[str, Any] = {}
-    if final_audio.exists():
-        payload["audio"] = {
-            "path": str(final_audio),
-            "size": final_audio.stat().st_size,
-            "sha256": _safe_sha256(final_audio),
-        }
-    if final_video.exists():
-        payload["video"] = {
-            "path": str(final_video),
-            "size": final_video.stat().st_size,
-            "sha256": _safe_sha256(final_video),
-        }
-    return payload
-
-
-def _cleanup_speaker_profiles(profiles: list[dict[str, Any]]) -> None:
-    for profile in profiles:
-        path_raw = str(profile.get("referencePath") or "").strip()
-        if not path_raw:
-            continue
-        try:
-            path = Path(path_raw)
-            if path.exists() and path.is_file():
-                path.unlink(missing_ok=True)
-            parent = path.parent
-            if parent.exists() and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-        except Exception:
-            continue
-
-
-def _run_dubbing_job_v2(job_id: str, job_payload: dict[str, Any]) -> None:
-    job_dir = Path(job_payload["jobDir"])
-    job_dir.mkdir(parents=True, exist_ok=True)
-    stage_timeline: list[dict[str, Any]] = []
-    active_stage: dict[str, Any] | None = None
-    report_path = job_dir / "report.json"
-    speaker_profiles: list[dict[str, Any]] = []
-    speaker_synthesis_stats: dict[str, dict[str, int]] = {}
-    synthesis_failures: list[dict[str, Any]] = []
-    tts_requests: list[dict[str, Any]] = []
-    selected_routes: list[dict[str, Any]] = []
-    quality_gate: dict[str, Any] = {"passed": False, "reasons": []}
-    preflight: dict[str, Any] = {"ok": False, "checks": [], "failureCount": 0}
-    json_diagnostics: list[dict[str, Any]] = []
-    speaker_stats: dict[str, Any] = {
-        "detectedSpeakers": 0,
-        "mappedSpeakers": 0,
-        "fallbackBindings": [],
-        "driftAlerts": [],
-    }
-    qos_state: dict[str, Any] = {
-        "selectedProfile": "cpu_quality",
-        "downgraded": False,
-        "reason": "",
-        "gpuUsed": False,
-    }
-    language_stats: dict[str, Any] = {
-        "mixedSourceDetected": False,
-        "dominantSourceLanguage": "unknown",
-        "segmentLanguageCounts": {},
-        "targetLanguageApplied": "auto",
-        "unsupportedSegments": [],
-    }
-    policy_enforcement: dict[str, Any] = {
-        "requestedTtsRoute": "auto",
-        "appliedTtsRoute": "gem_only",
-        "pinnedDirectorModel": VF_DUB_DIRECTOR_MODEL,
-        "pinnedTtsModel": VF_DUB_TTS_MODEL,
-        "strictNoFallback": True,
-    }
-    clone_scope = "job_only"
-    engine_selected = "AUTO_RELIABLE"
-    engine_executed = "GEM"
-    processing_profile = "cpu_quality"
-    multispeaker_policy = "hybrid_auto"
-    voice_binding_policy = "stable_fallback"
-    qos_policy = "adaptive_hq_first"
-    hardware_policy = "gpu_preferred"
-    timeout_policy = "adaptive"
-    live_play_mode = "off"
-    live_chunk_target_ms = 3000
-    live_include_chunk_audio = False
-    max_speaker_count = 8
-    live_enabled = False
-    live_chunks_meta: list[dict[str, Any]] = []
-    live_next_cursor = 0
-    clip_window: dict[str, int] | None = None
-    fallback_used = False
-    fallback_reason: Optional[str] = None
-    supports_one_shot_clone_at_decision = True
-    voice_model = ""
-    token_usage: dict[str, Any] = {
-        "billingMode": "gemini_tokens",
-        "reserved": 0,
-        "exact": 0,
-        "debitedVf": 0,
-        "byStage": {},
-        "bySegment": [],
-    }
-
-    def set_stage(stage_name: str, progress: int) -> None:
-        nonlocal active_stage
-        now = _now_ms()
-        if active_stage and active_stage.get("status") == "running":
-            active_stage["status"] = "completed"
-            active_stage["endMs"] = now
-            active_stage["durationMs"] = max(0, now - int(active_stage.get("startMs") or now))
-        active_stage = {
-            "stage": stage_name,
-            "status": "running",
-            "startMs": now,
-            "endMs": None,
-            "durationMs": None,
-        }
-        stage_timeline.append(active_stage)
-        _update_dubbing_job(job_id, stage=stage_name, progress=progress, stageTimeline=stage_timeline)
-
-    def close_stage(status: str) -> None:
-        nonlocal active_stage
-        if not active_stage or active_stage.get("status") != "running":
-            return
-        now = _now_ms()
-        active_stage["status"] = status
-        active_stage["endMs"] = now
-        active_stage["durationMs"] = max(0, now - int(active_stage.get("startMs") or now))
-        active_stage = None
-
-    try:
-        _update_dubbing_job(
-            job_id,
-            status="running",
-            stage="preflight",
-            progress=1,
-            pipelineVersion=VF_DUB_PIPELINE_VERSION,
-            errorCode=None,
-            stageTimeline=stage_timeline,
-        )
-        _append_dubbing_log(job_id, f"Starting dubbing pipeline {VF_DUB_PIPELINE_VERSION}")
-
-        from video_dubbing.config import build_config, run_strict_preflight
-        from video_dubbing.main import run_pipeline
-
-        source_path = Path(job_payload["sourcePath"])
-        cfg = build_config(job_dir)
-        preflight = run_strict_preflight(cfg, source_path)
-        _update_dubbing_job(job_id, preflight=preflight)
-        if not preflight.get("ok"):
-            _update_dubbing_job(
-                job_id,
-                status="failed",
-                stage="preflight",
-                progress=0,
-                errorCode="PRECHECK_FAILED",
-                error="Strict preflight failed. Download report for check remediation steps.",
-            )
-            report_path.write_text(
-                json.dumps(
-                    {
-                        "pipelineVersion": VF_DUB_PIPELINE_VERSION,
-                        "jobId": job_id,
-                        "preflight": preflight,
-                        "stageTimeline": stage_timeline,
-                        "selectedVoices": [],
-                        "segmentStats": {},
-                        "alignment": [],
-                        "outputFiles": {},
-                        "speakerDetection": {"speakers": [], "segmentCount": 0},
-                        "cloneStore": {"scope": "job_only", "profiles": []},
-                        "ttsRequests": [],
-                        "synthesisFailures": [],
-                        "qualityGate": {"passed": False, "reasons": ["preflight_failed"]},
-                        "speakerSynthesisStats": {},
-                        "speakerStats": speaker_stats,
-                        "engineSelected": engine_selected,
-                        "engineExecuted": engine_executed,
-                        "engineSelectedDisplay": _conversion_policy_display_name(engine_selected),
-                        "engineExecutedDisplay": _executed_engine_display_name(engine_executed),
-                        "qosState": qos_state,
-                        "languageStats": language_stats,
-                        "policyEnforcement": policy_enforcement,
-                        "fallbackUsed": fallback_used,
-                        "fallbackReason": fallback_reason,
-                        "supportsOneShotCloneAtDecision": supports_one_shot_clone_at_decision,
-                        "directorJson": {},
-                        "isochronyStats": {},
-                        "voiceTransferMetrics": {},
-                        "videoSyncMetrics": {},
-                        "tokenUsage": token_usage,
-                        "assets": _video_pipeline_assets_status(),
-                        "thinkingPolicy": {},
-                        "jsonDiagnostics": json_diagnostics,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            _update_dubbing_job(
-                job_id,
-                reportPath=str(report_path),
-                speakerProfiles=[],
-                speakerSynthesisStats={},
-                qualityGate={"passed": False, "reasons": ["preflight_failed"]},
-                speakerStats=speaker_stats,
-                engineSelected=engine_selected,
-                engineExecuted=engine_executed,
-                engineSelectedDisplay=_conversion_policy_display_name(engine_selected),
-                engineExecutedDisplay=_executed_engine_display_name(engine_executed),
-                qosState=qos_state,
-                languageStats=language_stats,
-                policyEnforcement=policy_enforcement,
-                fallbackUsed=fallback_used,
-                fallbackReason=fallback_reason,
-                supportsOneShotCloneAtDecision=supports_one_shot_clone_at_decision,
-                jsonDiagnostics=json_diagnostics,
-            )
-            return
-
-        target_language = _normalize_target_language(str(job_payload.get("target_language") or "auto"))
-        advanced = job_payload.get("advanced") if isinstance(job_payload.get("advanced"), dict) else {}
-        input_voice_map = advanced.get("voice_map") if isinstance(advanced.get("voice_map"), dict) else {}
-        voice_model = str(advanced.get("voice_model") or "").strip()
-        engine_selected = _normalize_conversion_policy(str(advanced.get("engine_policy") or "AUTO_RELIABLE"))
-        requested_tts_route = str(advanced.get("tts_route") or "auto").strip().lower()
-        if requested_tts_route not in {"auto", "gem_only", "kokoro_only"}:
-            requested_tts_route = "auto"
-        tts_route = requested_tts_route
-        engine_executed = _default_engine_for_tts_route(tts_route)
-        multispeaker_policy = _normalize_multispeaker_policy(
-            str(advanced.get("multispeaker_policy") or "hybrid_auto"),
-            default="hybrid_auto",
-        )
-        voice_binding_policy = _normalize_voice_binding_policy(
-            str(advanced.get("voice_binding_policy") or "stable_fallback"),
-            default="stable_fallback",
-        )
-        qos_policy = _normalize_qos_policy(
-            str(advanced.get("qos_policy") or "adaptive_hq_first"),
-            default="adaptive_hq_first",
-        )
-        hardware_policy = _normalize_hardware_policy(
-            str(advanced.get("hardware_policy") or "gpu_preferred"),
-            default="gpu_preferred",
-        )
-        timeout_policy = _normalize_timeout_policy(
-            str(advanced.get("timeout_policy") or "adaptive"),
-            default="adaptive",
-        )
-        live_play_mode = _normalize_live_play_mode(
-            str(advanced.get("live_play_mode") or "progressive_audio"),
-            default="progressive_audio",
-        )
-        live_chunk_target_ms = _safe_bounded_int(
-            advanced.get("live_chunk_target_ms"),
-            default=3000,
-            min_value=600,
-            max_value=12000,
-        )
-        live_include_chunk_audio = bool(advanced.get("live_include_chunk_audio"))
-        max_speaker_count = _safe_bounded_int(
-            advanced.get("max_speaker_count"),
-            default=8,
-            min_value=1,
-            max_value=16,
-        )
-        source_language_mode = _normalize_source_language_mode(
-            str(advanced.get("source_language_mode") or "auto_per_segment"),
-            default="auto_per_segment",
-        )
-        language_coverage_profile = _normalize_language_coverage_profile(
-            str(advanced.get("language_coverage_profile") or "core12"),
-            default="core12",
-        )
-        policy_enforcement = {
-            "requestedTtsRoute": requested_tts_route,
-            "appliedTtsRoute": tts_route,
-            "pinnedDirectorModel": VF_DUB_DIRECTOR_MODEL,
-            "pinnedTtsModel": VF_DUB_TTS_MODEL,
-            "strictNoFallback": True,
-        }
-        if language_coverage_profile == "core12" and target_language != "auto" and target_language not in SUPPORTED_TRANSCRIBE_LANGUAGE_CODES:
-            raise RuntimeError("phase_failed:translation:unsupported_target_language")
-        language_stats["targetLanguageApplied"] = target_language
-        live_enabled = bool(VF_DUB_LIVE_PLAY_ENABLED and live_play_mode == "progressive_audio")
-        segment_failure_policy = str(advanced.get("segment_failure_policy") or "hard_fail").strip().lower()
-        clone_scope = str(advanced.get("clone_scope") or "job_only").strip().lower()
-        transcript_override = str(advanced.get("transcript_override") or "").strip()
-        processing_profile = _normalize_dubbing_processing_profile(
-            str(advanced.get("processing_profile") or "cpu_quality"),
-            default="cpu_quality",
-        )
-        processing_profile, qos_state, profile_overrides = _select_dubbing_qos_state(
-            requested_profile=processing_profile,
-            qos_policy=qos_policy,
-            hardware_policy=hardware_policy,
-            transcript_override=transcript_override,
-        )
-        clip_window = _normalize_dubbing_clip_window(advanced.get("clip_window"))
-        _ = clone_scope
-        clone_required = clone_scope == "job_only" or bool(input_voice_map)
-        _ = clone_required
-        supports_one_shot_clone_at_decision = False
-
-        _cleanup_expired_dubbing_live_artifacts()
-        _cleanup_dubbing_live_artifacts(job_id)
-        _update_dubbing_job(
-            job_id,
-            qosState=qos_state,
-            languageStats=language_stats,
-            policyEnforcement=policy_enforcement,
-            live={
-                "enabled": live_enabled,
-                "mode": live_play_mode if live_enabled else "off",
-                "playableChunks": 0,
-                "playableDurationMs": 0,
-            },
-            chunkCursorNext=0,
-            liveChunks=[],
-        )
-
-        pipeline_source_path = source_path
-        if clip_window is not None:
-            clipped_suffix = source_path.suffix if source_path.suffix else ".mp4"
-            clipped_path = job_dir / f"source_clip_{int(clip_window['start_ms'])}_{int(clip_window['end_ms'])}{clipped_suffix}"
-            pipeline_source_path = _trim_media_to_clip_window(
-                source_path,
-                clipped_path,
-                start_ms=int(clip_window["start_ms"]),
-                end_ms=int(clip_window["end_ms"]),
-            )
-            _append_dubbing_log(
-                job_id,
-                f"Applied clip window start_ms={clip_window['start_ms']} end_ms={clip_window['end_ms']}",
-            )
-
-        stage_map = {
-            "acoustic_isolation": ("acoustic_isolation", 12),
-            "speaker_segmentation": ("speaker_segmentation", 28),
-            "translation": ("translation", 44),
-            "tts": ("tts", 62),
-            "voice_transfer": ("voice_transfer", 80),
-            "video_lipsync": ("video_lipsync", 96),
-        }
-
-        def _pipeline_logger(message: str) -> None:
-            stripped = (message or "").strip()
-            if stripped.startswith("[stage:start] "):
-                stage_name = stripped.split("[stage:start] ", 1)[1].strip()
-                stage, progress = stage_map.get(stage_name, (stage_name, 5))
-                set_stage(stage, progress)
-            elif stripped.startswith("[stage:end] "):
-                close_stage("completed")
-            _append_dubbing_log(job_id, stripped)
-            if _is_job_cancelled(job_id):
-                raise RuntimeError("cancelled")
-
-        def _resolve_voice_map(segments: list[dict], initial: dict[str, str]) -> dict[str, str]:
-            speakers = sorted({str(seg.get("speaker") or "SPEAKER_00") for seg in segments})
-            if len(speakers) == 0 and len(segments) > 0:
-                raise RuntimeError("speaker_detection_empty")
-            preferred_seed = input_voice_map if input_voice_map else initial
-            preferred_map = preferred_seed if isinstance(preferred_seed, dict) else {}
-            resolved_map, routed = _auto_route_dubbing_voices(
-                preferred_map=_build_preferred_voice_map_for_segments(preferred_map, segments),
-                speakers=speakers,
-                tts_route=tts_route,
-            )
-            selected_engine_by_speaker = {
-                str(item.get("speaker") or ""): str(item.get("engine") or "GEM")
-                for item in routed
-                if str(item.get("status") or "") == "selected"
-            }
-            default_engine = _default_engine_for_tts_route(tts_route)
-            for seg in segments:
-                speaker = str(seg.get("speaker") or "SPEAKER_00")
-                seg["tts_engine"] = selected_engine_by_speaker.get(speaker, default_engine)
-                chosen_voice = str(resolved_map.get(speaker) or resolved_map.get("default") or "").strip()
-                if chosen_voice:
-                    seg["voice_id"] = chosen_voice
-            selected_routes[:] = routed
-            speaker_stats["mappedSpeakers"] = len([speaker for speaker in speakers if speaker in resolved_map])
-            return resolved_map
-
-        def _pipeline_live_chunk(chunk: dict[str, Any]) -> None:
-            nonlocal live_next_cursor
-            if not live_enabled:
-                return
-            if _is_job_cancelled(job_id):
-                return
-            if not isinstance(chunk, dict):
-                return
-            chunk_bytes = bytes(chunk.get("audio_bytes") or b"")
-            if not chunk_bytes:
-                return
-            chunk_index = int(chunk.get("index") or live_next_cursor)
-            safe_speaker = str(chunk.get("speaker") or "SPEAKER_00")
-            safe_engine = str(chunk.get("engine") or "")
-            safe_voice = str(chunk.get("voice_id") or "")
-            text_chars = int(chunk.get("text_chars") or 0)
-            timeline_start_ms = int(chunk.get("timeline_start_ms") or 0)
-            timeline_end_ms = int(chunk.get("timeline_end_ms") or timeline_start_ms)
-            preview_kind = str(chunk.get("preview_kind") or "speech_only").strip() or "speech_only"
-            persisted = _persist_dubbing_live_chunk(
-                job_id,
-                chunk_index,
-                chunk_bytes,
-                meta={
-                    "speakerId": safe_speaker,
-                    "engine": safe_engine,
-                    "voiceId": safe_voice,
-                    "textChars": text_chars,
-                    "contentType": str(chunk.get("content_type") or "audio/wav"),
-                    "timelineStartMs": timeline_start_ms,
-                    "timelineEndMs": timeline_end_ms,
-                    "previewKind": preview_kind,
-                },
-            )
-            existing_indexes = {
-                int(item.get("index"))
-                for item in live_chunks_meta
-                if isinstance(item, dict) and item.get("index") is not None
-            }
-            persisted_index = int(persisted.get("index")) if persisted.get("index") is not None else -1
-            if persisted_index in existing_indexes:
-                live_chunks_meta[:] = [
-                    item
-                    for item in live_chunks_meta
-                    if (int(item.get("index")) if item.get("index") is not None else -1) != persisted_index
-                ]
-            live_chunks_meta.append(persisted)
-            live_chunks_meta.sort(key=lambda item: int(item.get("index") or 0))
-            live_next_cursor = max(live_next_cursor, int(persisted.get("index") or 0) + 1)
-            playable_duration_ms = sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)
-            _update_dubbing_job(
-                job_id,
-                live={
-                    "enabled": True,
-                    "mode": live_play_mode,
-                    "playableChunks": len(live_chunks_meta),
-                    "playableDurationMs": int(playable_duration_ms),
-                    "chunkCursorNext": int(live_next_cursor),
-                },
-                chunkCursorNext=int(live_next_cursor),
-                liveChunks=list(live_chunks_meta),
-            )
-
-        result = run_pipeline(
-            source_path=pipeline_source_path,
-            output_dir=job_dir,
-            target_language=target_language,
-            tts_route=tts_route,
-            voice_map=input_voice_map,
-            strict=VF_DUB_STRICT_CORE_PHASES,
-            transcript_override=transcript_override,
-            config_overrides=profile_overrides,
-            voice_map_resolver=_resolve_voice_map,
-            runtime_options={
-                "multispeaker_policy": multispeaker_policy,
-                "voice_binding_policy": voice_binding_policy,
-                "qos_policy": qos_policy,
-                "hardware_policy": hardware_policy,
-                "timeout_policy": timeout_policy,
-                "live_play_mode": live_play_mode if live_enabled else "off",
-                "live_chunk_target_ms": live_chunk_target_ms,
-                "max_speaker_count": max_speaker_count,
-                "source_language_mode": source_language_mode,
-                "language_coverage_profile": language_coverage_profile,
-                "strict_gemini_only": tts_route == "gem_only",
-                "strict_no_fallback": True,
-                "director_model": VF_DUB_DIRECTOR_MODEL,
-                "tts_model": VF_DUB_TTS_MODEL,
-                "voice_model": voice_model,
-                "policy_enforcement": policy_enforcement,
-                "live_chunk_callback": _pipeline_live_chunk if live_enabled else None,
-            },
-            logger=_pipeline_logger,
-        )
-        close_stage("completed")
-
-        final_video = Path(str(result.get("dubbed_video_final") or ""))
-        final_audio = Path(str(result.get("dubbed_audio") or ""))
-        chosen = final_video if final_video.exists() else final_audio
-        if not chosen.exists():
-            raise RuntimeError("Pipeline completed but no final output file was generated")
-
-        segments = result.get("segments") or []
-        alignment: list[dict[str, Any]] = []
-        speakers = sorted({str(seg.get("speaker") or "SPEAKER_00") for seg in segments})
-        if len(speakers) == 0 and len(segments) > 0:
-            raise RuntimeError("speaker_detection_empty")
-        if not selected_routes:
-            _, selected_routes = _auto_route_dubbing_voices(
-                preferred_map=_build_preferred_voice_map_for_segments(input_voice_map, segments),
-                speakers=speakers,
-                tts_route=tts_route,
-            )
-        alignment = list(result.get("alignment") or [])
-        if not alignment:
-            for idx, seg in enumerate(segments):
-                start = float(seg.get("start") or 0.0)
-                end = float(seg.get("end") or start)
-                duration = max(0.0, end - start)
-                alignment.append(
-                    {
-                        "index": idx,
-                        "score": _build_alignment_score(duration, duration),
-                        "target": duration,
-                        "actual": duration,
-                    }
-                )
-
-        result_language_stats = result.get("language_stats") if isinstance(result.get("language_stats"), dict) else {}
-        json_diagnostics = _normalize_json_diagnostics(result.get("json_diagnostics"))
-        language_stats = {
-            "mixedSourceDetected": bool(result_language_stats.get("mixedSourceDetected", language_stats.get("mixedSourceDetected", False))),
-            "dominantSourceLanguage": str(
-                result_language_stats.get("dominantSourceLanguage")
-                or language_stats.get("dominantSourceLanguage")
-                or "unknown"
-            ),
-            "segmentLanguageCounts": dict(
-                result_language_stats.get("segmentLanguageCounts")
-                if isinstance(result_language_stats.get("segmentLanguageCounts"), dict)
-                else language_stats.get("segmentLanguageCounts")
-                if isinstance(language_stats.get("segmentLanguageCounts"), dict)
-                else {}
-            ),
-            "targetLanguageApplied": str(
-                result_language_stats.get("targetLanguageApplied")
-                or result.get("target_language_applied")
-                or language_stats.get("targetLanguageApplied")
-                or target_language
-            ),
-            "unsupportedSegments": list(
-                result_language_stats.get("unsupportedSegments")
-                if isinstance(result_language_stats.get("unsupportedSegments"), list)
-                else language_stats.get("unsupportedSegments")
-                if isinstance(language_stats.get("unsupportedSegments"), list)
-                else []
-            ),
-        }
-
-        speaker_profiles = list(result.get("speaker_profiles") or [])
-        tts_requests = list(result.get("tts_requests") or [])
-        engine_executed = _resolve_engine_executed_from_requests(tts_requests)
-        synthesis_failures = list(result.get("synthesis_failures") or [])
-        fallback_bindings = list(result.get("speaker_fallback_bindings") or [])
-        if bool(policy_enforcement.get("strictNoFallback")) and fallback_bindings:
-            raise RuntimeError("phase_failed:tts:strict_no_fallback_violation")
-        for speaker in speakers:
-            speaker_synthesis_stats[speaker] = {"segments": 0, "ok": 0, "failed": 0}
-        for req in tts_requests:
-            speaker = str(req.get("speaker") or "SPEAKER_00")
-            stats = speaker_synthesis_stats.setdefault(speaker, {"segments": 0, "ok": 0, "failed": 0})
-            stats["segments"] += 1
-            if req.get("ok"):
-                stats["ok"] += 1
-            else:
-                stats["failed"] += 1
-
-        speaker_voice_history: dict[str, set[str]] = {}
-        for req in tts_requests:
-            speaker = str(req.get("speaker") or "SPEAKER_00")
-            voice_id = str(req.get("voice_id") or "").strip()
-            if not voice_id:
-                continue
-            values = speaker_voice_history.setdefault(speaker, set())
-            values.add(voice_id)
-        drift_alerts: list[dict[str, Any]] = []
-        for speaker, voices in speaker_voice_history.items():
-            if len(voices) <= 1:
-                continue
-            drift_alerts.append(
-                {
-                    "speaker": speaker,
-                    "voiceIds": sorted(voices),
-                    "reason": "multi_voice_detected",
-                }
-            )
-        speaker_stats = {
-            "detectedSpeakers": len(speakers),
-            "mappedSpeakers": max(
-                int(speaker_stats.get("mappedSpeakers") or 0),
-                len(
-                    [
-                        speaker
-                        for speaker in speakers
-                        if str(
-                            (
-                                result.get("voice_map_resolved")
-                                if isinstance(result.get("voice_map_resolved"), dict)
-                                else {}
-                            ).get(speaker)
-                            or ""
-                        ).strip()
-                    ]
-                ),
-            ),
-            "fallbackBindings": fallback_bindings,
-            "driftAlerts": drift_alerts,
-        }
-        fallback_used = fallback_used or bool(fallback_bindings)
-        if fallback_used and not fallback_reason:
-            fallback_reason = "speaker_binding_fallback"
-
-        if synthesis_failures and segment_failure_policy == "hard_fail":
-            raise RuntimeError(f"phase_failed:tts:segment_failures={len(synthesis_failures)}")
-
-        director_json = dict(result.get("director_json") or {})
-        isochrony_stats = dict(result.get("isochrony_stats") or {})
-        voice_transfer_metrics = dict(result.get("voice_transfer_metrics") or {})
-        video_sync_metrics = dict(result.get("video_sync_metrics") or {})
-        token_usage = dict(result.get("token_usage") or token_usage)
-        assets_payload = dict(result.get("assets") or _video_pipeline_assets_status())
-        thinking_policy = dict(result.get("thinking_policy") or {})
-        output_files = _build_dubbing_output_files(result)
-        segment_stats = {
-            "count": len(segments),
-            "speakers": speakers,
-            "language": result.get("language") or target_language,
-        }
-        quality_gate = {"passed": len(synthesis_failures) == 0, "reasons": []}
-        if synthesis_failures:
-            quality_gate["reasons"].append("segment_synthesis_failed")
-        report_payload = {
-            "pipelineVersion": VF_DUB_PIPELINE_VERSION,
-            "jobId": job_id,
-            "preflight": preflight,
-            "stageTimeline": stage_timeline,
-            "selectedVoices": selected_routes,
-            "segmentStats": segment_stats,
-            "alignment": alignment,
-            "outputFiles": output_files,
-            "speakerDetection": {"speakers": speakers, "segmentCount": len(segments)},
-            "cloneStore": {"scope": clone_scope, "profiles": speaker_profiles},
-            "ttsRequests": tts_requests,
-            "synthesisFailures": synthesis_failures,
-            "qualityGate": quality_gate,
-            "speakerSynthesisStats": speaker_synthesis_stats,
-            "speakerStats": speaker_stats,
-            "engineSelected": engine_selected,
-            "engineExecuted": engine_executed,
-            "engineSelectedDisplay": _conversion_policy_display_name(engine_selected),
-            "engineExecutedDisplay": _executed_engine_display_name(engine_executed),
-            "processingProfile": processing_profile,
-            "clipWindow": clip_window,
-            "qosState": qos_state,
-            "languageStats": language_stats,
-            "policyEnforcement": policy_enforcement,
-            "live": {
-                "enabled": bool(live_enabled),
-                "mode": live_play_mode if live_enabled else "off",
-                "playableChunks": len(live_chunks_meta),
-                "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                "chunkCursorNext": int(live_next_cursor),
-            },
-            "fallbackUsed": fallback_used,
-            "fallbackReason": fallback_reason,
-            "supportsOneShotCloneAtDecision": supports_one_shot_clone_at_decision,
-            "directorJson": director_json,
-            "isochronyStats": isochrony_stats,
-            "voiceTransferMetrics": voice_transfer_metrics,
-            "videoSyncMetrics": video_sync_metrics,
-            "tokenUsage": token_usage,
-            "assets": assets_payload,
-            "thinkingPolicy": thinking_policy,
-            "jsonDiagnostics": json_diagnostics,
-        }
-        report_path.write_text(json.dumps(report_payload, indent=2), encoding="utf-8")
-
-        _update_dubbing_job(
-            job_id,
-            status="completed",
-            stage="completed",
-            progress=100,
-            resultPath=str(chosen),
-            alignment=alignment,
-            script=_build_script_from_segments(segments),
-            pipelineVersion=VF_DUB_PIPELINE_VERSION,
-            errorCode=None,
-            preflight=preflight,
-            stageTimeline=stage_timeline,
-            reportPath=str(report_path),
-            outputFiles=output_files,
-            speakerProfiles=speaker_profiles,
-            speakerSynthesisStats=speaker_synthesis_stats,
-            speakerStats=speaker_stats,
-            qualityGate=quality_gate,
-            engineSelected=engine_selected,
-            engineExecuted=engine_executed,
-            engineSelectedDisplay=_conversion_policy_display_name(engine_selected),
-            engineExecutedDisplay=_executed_engine_display_name(engine_executed),
-            processingProfile=processing_profile,
-            clipWindow=clip_window,
-            qosState=qos_state,
-            languageStats=language_stats,
-            policyEnforcement=policy_enforcement,
-            live={
-                "enabled": bool(live_enabled),
-                "mode": live_play_mode if live_enabled else "off",
-                "playableChunks": len(live_chunks_meta),
-                "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                "chunkCursorNext": int(live_next_cursor),
-            },
-            chunkCursorNext=int(live_next_cursor),
-            liveChunks=list(live_chunks_meta),
-            fallbackUsed=fallback_used,
-            fallbackReason=fallback_reason,
-            supportsOneShotCloneAtDecision=supports_one_shot_clone_at_decision,
-            directorJson=director_json,
-            isochronyStats=isochrony_stats,
-            voiceTransferMetrics=voice_transfer_metrics,
-            videoSyncMetrics=video_sync_metrics,
-            tokenUsage=token_usage,
-            assets=assets_payload,
-            thinkingPolicy=thinking_policy,
-            jsonDiagnostics=json_diagnostics,
-        )
-        _append_dubbing_log(job_id, "Dubbing completed.")
-        with DUBBING_JOB_LOCK:
-            terminal_job = dict(DUBBING_JOBS.get(job_id) or {})
-        if terminal_job:
-            _notification_emit_dubbing_job_terminal(terminal_job)
-    except Exception as exc:  # noqa: BLE001
-        close_stage("failed")
-        exc_json_diagnostics = _extract_json_diagnostics_from_exception(exc)
-        if exc_json_diagnostics:
-            json_diagnostics = exc_json_diagnostics
-        if str(exc) == "cancelled":
-            _update_dubbing_job(
-                job_id,
-                status="cancelled",
-                stage="cancelled",
-                progress=0,
-                errorCode="CANCELLED",
-                stageTimeline=stage_timeline,
-                speakerProfiles=speaker_profiles,
-                speakerSynthesisStats=speaker_synthesis_stats,
-                speakerStats=speaker_stats,
-                qualityGate=quality_gate,
-                engineSelected=engine_selected,
-                engineExecuted=engine_executed,
-                engineSelectedDisplay=_conversion_policy_display_name(engine_selected),
-                engineExecutedDisplay=_executed_engine_display_name(engine_executed),
-                processingProfile=processing_profile,
-                clipWindow=clip_window,
-                qosState=qos_state,
-                languageStats=language_stats,
-                policyEnforcement=policy_enforcement,
-                live={
-                    "enabled": bool(live_enabled),
-                    "mode": live_play_mode if live_enabled else "off",
-                    "playableChunks": len(live_chunks_meta),
-                    "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                    "chunkCursorNext": int(live_next_cursor),
-                },
-                chunkCursorNext=int(live_next_cursor),
-                liveChunks=list(live_chunks_meta),
-                fallbackUsed=fallback_used,
-                fallbackReason=fallback_reason,
-                supportsOneShotCloneAtDecision=supports_one_shot_clone_at_decision,
-                jsonDiagnostics=json_diagnostics,
-            )
-            _append_dubbing_log(job_id, "Dubbing cancelled.")
-            with DUBBING_JOB_LOCK:
-                terminal_job = dict(DUBBING_JOBS.get(job_id) or {})
-            if terminal_job:
-                _notification_emit_dubbing_job_terminal(terminal_job)
-        else:
-            error_code = "PRECHECK_FAILED" if "strict_preflight_failed" in str(exc) else _extract_phase_error_code(exc)
-            quality_gate["passed"] = False
-            if str(exc):
-                quality_gate["reasons"] = [str(exc)]
-            _update_dubbing_job(
-                job_id,
-                status="failed",
-                stage="failed",
-                error=str(exc),
-                errorCode=error_code,
-                stageTimeline=stage_timeline,
-                speakerProfiles=speaker_profiles,
-                speakerSynthesisStats=speaker_synthesis_stats,
-                speakerStats=speaker_stats,
-                qualityGate=quality_gate,
-                engineSelected=engine_selected,
-                engineExecuted=engine_executed,
-                engineSelectedDisplay=_conversion_policy_display_name(engine_selected),
-                engineExecutedDisplay=_executed_engine_display_name(engine_executed),
-                processingProfile=processing_profile,
-                clipWindow=clip_window,
-                qosState=qos_state,
-                languageStats=language_stats,
-                policyEnforcement=policy_enforcement,
-                live={
-                    "enabled": bool(live_enabled),
-                    "mode": live_play_mode if live_enabled else "off",
-                    "playableChunks": len(live_chunks_meta),
-                    "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                    "chunkCursorNext": int(live_next_cursor),
-                },
-                chunkCursorNext=int(live_next_cursor),
-                liveChunks=list(live_chunks_meta),
-                fallbackUsed=fallback_used,
-                fallbackReason=fallback_reason,
-                supportsOneShotCloneAtDecision=supports_one_shot_clone_at_decision,
-                jsonDiagnostics=json_diagnostics,
-            )
-            _append_dubbing_log(job_id, f"Error: {exc}")
-            with DUBBING_JOB_LOCK:
-                terminal_job = dict(DUBBING_JOBS.get(job_id) or {})
-            if terminal_job:
-                _notification_emit_dubbing_job_terminal(terminal_job)
-        try:
-            if not report_path.exists():
-                report_path.write_text(
-                    json.dumps(
-                        {
-                            "pipelineVersion": VF_DUB_PIPELINE_VERSION,
-                            "jobId": job_id,
-                            "preflight": preflight,
-                            "stageTimeline": stage_timeline,
-                            "selectedVoices": selected_routes,
-                            "segmentStats": {},
-                            "alignment": [],
-                            "outputFiles": {},
-                            "speakerDetection": {"speakers": [], "segmentCount": 0},
-                            "cloneStore": {"scope": "job_only", "profiles": speaker_profiles},
-                            "ttsRequests": tts_requests,
-                            "synthesisFailures": synthesis_failures,
-                            "qualityGate": quality_gate,
-                            "speakerSynthesisStats": speaker_synthesis_stats,
-                            "speakerStats": speaker_stats,
-                            "engineSelected": engine_selected,
-                            "engineExecuted": engine_executed,
-                            "engineSelectedDisplay": _conversion_policy_display_name(engine_selected),
-                            "engineExecutedDisplay": _executed_engine_display_name(engine_executed),
-                            "processingProfile": processing_profile,
-                            "clipWindow": clip_window,
-                            "qosState": qos_state,
-                            "languageStats": language_stats,
-                            "policyEnforcement": policy_enforcement,
-                            "live": {
-                                "enabled": bool(live_enabled),
-                                "mode": live_play_mode if live_enabled else "off",
-                                "playableChunks": len(live_chunks_meta),
-                                "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                                "chunkCursorNext": int(live_next_cursor),
-                            },
-                            "fallbackUsed": fallback_used,
-                            "fallbackReason": fallback_reason,
-                            "supportsOneShotCloneAtDecision": supports_one_shot_clone_at_decision,
-                            "directorJson": {},
-                            "isochronyStats": {},
-                            "voiceTransferMetrics": {},
-                            "videoSyncMetrics": {},
-                            "tokenUsage": token_usage,
-                            "assets": _video_pipeline_assets_status(),
-                            "thinkingPolicy": {},
-                            "jsonDiagnostics": json_diagnostics,
-                            "error": str(exc),
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            _update_dubbing_job(
-                job_id,
-                reportPath=str(report_path),
-                speakerProfiles=speaker_profiles,
-                speakerSynthesisStats=speaker_synthesis_stats,
-                speakerStats=speaker_stats,
-                qualityGate=quality_gate,
-                engineSelected=engine_selected,
-                engineExecuted=engine_executed,
-                engineSelectedDisplay=_conversion_policy_display_name(engine_selected),
-                engineExecutedDisplay=_executed_engine_display_name(engine_executed),
-                processingProfile=processing_profile,
-                clipWindow=clip_window,
-                qosState=qos_state,
-                languageStats=language_stats,
-                policyEnforcement=policy_enforcement,
-                live={
-                    "enabled": bool(live_enabled),
-                    "mode": live_play_mode if live_enabled else "off",
-                    "playableChunks": len(live_chunks_meta),
-                    "playableDurationMs": int(sum(int(item.get("durationMs") or 0) for item in live_chunks_meta)),
-                    "chunkCursorNext": int(live_next_cursor),
-                },
-                chunkCursorNext=int(live_next_cursor),
-                liveChunks=list(live_chunks_meta),
-                fallbackUsed=fallback_used,
-                fallbackReason=fallback_reason,
-                supportsOneShotCloneAtDecision=supports_one_shot_clone_at_decision,
-                jsonDiagnostics=json_diagnostics,
-            )
-        except Exception:
-            pass
-    finally:
-        if clone_scope == "job_only":
-            _cleanup_speaker_profiles(speaker_profiles)
-
-
-def _run_dubbing_job(job_id: str, job_payload: dict[str, Any]) -> None:
-    job_dir = Path(job_payload["jobDir"])
-    job_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        _update_dubbing_job(job_id, status="running", stage="ingest", progress=2)
-        _append_dubbing_log(job_id, "Starting automated video dubbing pipeline")
-
-        try:
-            from video_dubbing.main import run_pipeline
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"video_dubbing module import failed: {exc}") from exc
-
-        source_path = Path(job_payload["sourcePath"])
-        target_language = _normalize_target_language(str(job_payload.get("target_language") or "auto"))
-        voice_map = job_payload.get("voice_map") or {}
-        if not isinstance(voice_map, dict):
-            voice_map = {}
-
-        stage_map = {
-            "audio extracted": ("preprocess", 12),
-            "demucs": ("source_separation", 22),
-            "whisper": ("asr_alignment", 35),
-            "speaker": ("diarize", 45),
-            "emotion": ("emotion_detect", 55),
-            "segment": ("segment_detect", 62),
-            "tts": ("tts", 74),
-            "pyworld": ("prosody_transfer", 84),
-            "reconstruction": ("reconstruct", 92),
-            "latentsync": ("lip_sync", 97),
-        }
-
-        def _pipeline_logger(message: str) -> None:
-            lower = message.lower()
-            for token, (stage, progress) in stage_map.items():
-                if token in lower:
-                    _update_dubbing_job(job_id, stage=stage, progress=progress)
-                    break
-            _append_dubbing_log(job_id, message)
-            if _is_job_cancelled(job_id):
-                raise RuntimeError("cancelled")
-
-        result = run_pipeline(
-            source_path=source_path,
-            output_dir=job_dir,
-            target_language=target_language,
-            voice_map=voice_map,
-            logger=_pipeline_logger,
-        )
-
-        final_video = Path(str(result.get("dubbed_video_final") or ""))
-        final_audio = Path(str(result.get("dubbed_audio") or ""))
-        chosen = final_video if final_video.exists() else final_audio
-        if not chosen.exists():
-            raise RuntimeError("Pipeline completed but no final output file was generated")
-
-        segments = result.get("segments") or []
-        alignment: list[dict[str, Any]] = []
-        for idx, seg in enumerate(segments):
-            start = float(seg.get("start") or 0.0)
-            end = float(seg.get("end") or start)
-            duration = max(0.0, end - start)
-            alignment.append({"index": idx, "score": 1.0, "target": duration, "actual": duration})
-
-        _update_dubbing_job(
-            job_id,
-            status="completed",
-            stage="completed",
-            progress=100,
-            resultPath=str(chosen),
-            alignment=alignment,
-            script=_build_script_from_segments(segments),
-        )
-        _append_dubbing_log(job_id, "Dubbing completed.")
-    except Exception as exc:  # noqa: BLE001
-        if str(exc) == "cancelled":
-            _update_dubbing_job(job_id, status="cancelled", stage="cancelled", progress=0)
-            _append_dubbing_log(job_id, "Dubbing cancelled.")
-        else:
-            _update_dubbing_job(job_id, status="failed", stage="failed", error=str(exc))
-            _append_dubbing_log(job_id, f"Error: {exc}")
-
-
-@app.post("/video/transcribe", response_model=VideoTranscriptionResponse)
-async def video_transcribe(
-    file: UploadFile = File(...),
-    language: str = Form("auto"),
-    task: str = Form("transcribe"),
-    include_emotion: bool = Form(True),
-    return_words: bool = Form(True),
-    capture_emotions: Optional[bool] = Form(None),
-    speaker_label: Optional[str] = Form(None),
-) -> JSONResponse:
-    temp_dir = tempfile.mkdtemp(prefix="vf_transcribe_")
-    source_path = Path(temp_dir) / _safe_upload_name(file.filename, "source")
-    try:
-        written_bytes = await _write_upload_file_chunked(file, source_path)
-        if written_bytes <= 0:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-        _ = speaker_label  # Accepted for backward compatibility.
-        effective_include_emotion = bool(include_emotion)
-        if capture_emotions is not None:
-            effective_include_emotion = bool(capture_emotions)
-
-        asr_path = Path(temp_dir) / "asr.wav"
-        _convert_media_to_wav(str(source_path), str(asr_path), sample_rate=16000, channels=1)
-        whisper_payload = _transcribe_with_whisper(
-            asr_path,
-            language=_normalize_transcribe_language(language),
-            task=task,
-            return_words=bool(return_words),
-        )
-        segments = whisper_payload.get("segments", [])
-        detected_language = whisper_payload.get("language")
-
-        if effective_include_emotion and ENABLE_TRANSCRIBE_EMOTION_CAPTURE:
-            for idx, seg in enumerate(segments[:TRANSCRIBE_EMOTION_MAX_SEGMENTS]):
-                start = float(seg.get("start") or 0.0)
-                end = float(seg.get("end") or start + 0.5)
-                if end - start < TRANSCRIBE_EMOTION_MIN_SECONDS:
-                    continue
-                temp_seg = Path(temp_dir) / f"seg_{idx:04d}.wav"
-                _slice_audio_segment_to_wav(str(asr_path), str(temp_seg), start=start, end=end, sample_rate=16000)
-                emotion, source, confidence = _detect_emotion_from_segment_audio(
-                    str(temp_seg),
-                    language_hint=detected_language,
-                    fallback_text=seg.get("text") or "",
-                )
-                seg["emotion"] = emotion
-                seg["emotionSource"] = source
-                if confidence is not None:
-                    seg["emotionConfidence"] = confidence
-
-        director_segments: list[dict[str, Any]] = []
-        speaker_summary: list[dict[str, Any]] = []
-        director: dict[str, Any]
-        try:
-            from video_dubbing.config import build_config
-            from video_dubbing.pipeline import phase2_director_multimodal
-
-            cfg = build_config(Path(temp_dir) / "analysis")
-            for seg in segments:
-                if "speaker_confidence" not in seg:
-                    seg["speaker_confidence"] = 0.42
-            diarization_turns = phase2_director_multimodal._run_diarization(  # type: ignore[attr-defined]
-                asr_path,
-                cfg,
-                lambda _message: None,
-            )
-            if diarization_turns:
-                phase2_director_multimodal._apply_diarization_labels(segments, diarization_turns)  # type: ignore[attr-defined]
-            phase2_director_multimodal._merge_speaker_labels(segments, "hybrid_auto", 8)  # type: ignore[attr-defined]
-
-            for seg in segments:
-                seg["speaker"] = _speaker_display_label(str(seg.get("speaker") or ""))
-                tags = [
-                    str(tag).strip().lower()
-                    for tag in list(seg.get("affective_tags") or [])
-                    if str(tag).strip()
-                ]
-                if not tags:
-                    audio_emotion = str(seg.get("emotion") or "").strip().lower()
-                    if audio_emotion:
-                        tags = [audio_emotion]
-                    else:
-                        tags = phase2_director_multimodal._infer_affective_tags(str(seg.get("text") or ""))  # type: ignore[attr-defined]
-                seg["affective_tags"] = tags[:3] if tags else ["neutral"]
-                if not str(seg.get("emotion") or "").strip():
-                    seg["emotion"] = str((seg.get("affective_tags") or ["neutral"])[0] or "neutral")
-
-            for index, seg in enumerate(segments):
-                start_ms = int(round(float(seg.get("start") or 0.0) * 1000.0))
-                end_ms = int(round(float(seg.get("end") or seg.get("start") or 0.0) * 1000.0))
-                if end_ms <= start_ms:
-                    end_ms = start_ms + 240
-                director_segments.append(
-                    {
-                        "index": index,
-                        "speaker": str(seg.get("speaker") or "Speaker 1"),
-                        "speaker_raw": str(seg.get("speaker_raw") or seg.get("speaker") or "Speaker 1"),
-                        "speaker_confidence": float(seg.get("speaker_confidence") or 0.0),
-                        "speaker_source": str(seg.get("speaker_source") or "transcript"),
-                        "text": str(seg.get("text") or ""),
-                        "start_ms": start_ms,
-                        "end_ms": end_ms,
-                        "affective_tags": list(seg.get("affective_tags") or ["neutral"]),
-                    }
-                )
-
-            refinement_ctx: dict[str, Any] = {}
-            refinement = phase2_director_multimodal._refine_director_with_gemini(  # type: ignore[attr-defined]
-                ctx=refinement_ctx,
-                cfg=cfg,
-                director_segments=director_segments,
-                language=str(detected_language or "auto"),
-                strict_gemini_only=False,
-                log=lambda _message: None,
-            )
-            scene_complexity = phase2_director_multimodal._scene_complexity(  # type: ignore[attr-defined]
-                segments,
-                len({str(seg.get("speaker") or "Speaker 1") for seg in segments}),
-            )
-            if isinstance(refinement, dict):
-                refined_complexity = str(refinement.get("sceneComplexity") or "").strip().lower()
-                if refined_complexity in {"low", "medium", "high"}:
-                    scene_complexity = refined_complexity
-                refined_segments = refinement.get("segments") if isinstance(refinement.get("segments"), list) else []
-                refined_by_index = {
-                    int(item.get("index")): item
-                    for item in refined_segments
-                    if isinstance(item, dict) and item.get("index") is not None
-                }
-                for index, item in enumerate(director_segments):
-                    refined_item = refined_by_index.get(index)
-                    if not isinstance(refined_item, dict):
-                        continue
-                    tags = [
-                        str(tag).strip().lower()
-                        for tag in list(refined_item.get("affective_tags") or [])
-                        if str(tag).strip()
-                    ]
-                    if not tags:
-                        continue
-                    item["affective_tags"] = tags[:3]
-                    if index < len(segments):
-                        segments[index]["affective_tags"] = tags[:3]
-                        existing_emotion = str(segments[index].get("emotion") or "").strip()
-                        emotion_source = str(segments[index].get("emotionSource") or "").strip().lower()
-                        if not existing_emotion or emotion_source in {"", "transcript", "heuristic"}:
-                            segments[index]["emotion"] = tags[0]
-
-            script = _build_script_from_segments(segments)
-            speaker_summary = _summarize_transcription_speakers(segments)
-            director = {
-                "modelPreferred": cfg.director_model,
-                "modelResolved": cfg.director_model,
-                "segments": director_segments,
-                "sceneComplexity": scene_complexity,
-                "speakerCount": len(speaker_summary),
-                "speakerPolicy": "hybrid_auto",
-                "diarizationApplied": bool(diarization_turns),
-            }
-        except Exception:
-            script = _build_script_from_segments(segments)
-            for index, seg in enumerate(segments):
-                start_ms = int(round(float(seg.get("start") or 0.0) * 1000.0))
-                end_ms = int(round(float(seg.get("end") or seg.get("start") or 0.0) * 1000.0))
-                if end_ms <= start_ms:
-                    end_ms = start_ms + 240
-                seg["speaker"] = _speaker_display_label(str(seg.get("speaker") or ""))
-                director_segments.append(
-                    {
-                        "index": index,
-                        "speaker": str(seg.get("speaker") or "Speaker 1"),
-                        "text": str(seg.get("text") or ""),
-                        "start_ms": start_ms,
-                        "end_ms": end_ms,
-                        "affective_tags": [str(seg.get("emotion") or "neutral").strip().lower() or "neutral"],
-                    }
-                )
-            speaker_summary = _summarize_transcription_speakers(segments)
-            director = {
-                "modelPreferred": VF_DUB_DIRECTOR_MODEL,
-                "modelResolved": VF_DUB_DIRECTOR_MODEL,
-                "segments": director_segments,
-                "sceneComplexity": "low" if len(director_segments) <= 12 else "medium",
-                "speakerCount": len(speaker_summary),
-                "speakerPolicy": "transcript_only",
-                "diarizationApplied": False,
-            }
-        return JSONResponse(
-            {
-                "ok": True,
-                "language": detected_language,
-                "segments": segments,
-                "script": script,
-                "durationSec": _wav_duration_seconds(str(asr_path)),
-                "speakerCount": len(speaker_summary),
-                "speakers": speaker_summary,
-                "director": director,
-            }
-        )
-    finally:
-        _cleanup_paths(temp_dir)
-
-
-@app.post("/video/separate-stem")
-async def video_separate_stem(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    stem: str = Form("speech"),
-    model_name: str = Form(VF_DUB_PHASE1_MODEL),
-) -> FileResponse:
-    if not ENABLE_SOURCE_SEPARATION:
-        raise HTTPException(status_code=503, detail="Source separation is disabled.")
-
-    stem_token = str(stem or "speech").strip().lower()
-    if stem_token not in {"speech", "background"}:
-        raise HTTPException(status_code=400, detail="stem must be 'speech' or 'background'.")
-
-    temp_dir = tempfile.mkdtemp(prefix="vf_separate_upload_")
-    source_path = Path(temp_dir) / _safe_upload_name(file.filename, "source")
-    try:
-        written_bytes = await _write_upload_file_chunked(file, source_path)
-        if written_bytes <= 0:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        from video_dubbing.config import build_config
-        from video_dubbing.pipeline import phase1_acoustic_isolation
-
-        effective_model = str(model_name or "").strip() or VF_DUB_PHASE1_MODEL
-        cfg = build_config(Path(temp_dir))
-        cfg.phase1_model = effective_model
-        cfg.dereverb_model = VF_DUB_DEREVERB_MODEL
-        ctx: dict[str, Any] = {
-            "source_path": str(source_path),
-            "target_language": "auto",
-            "output_dir": str(cfg.output_root),
-            "assets": {},
-        }
-        phase1_acoustic_isolation.run(ctx, cfg, lambda _message: None)
-        speech_path = Path(str(ctx.get("vocals_dry") or ""))
-        background_path = Path(str(ctx.get("music_effects") or ""))
-        selected = speech_path if stem_token == "speech" else background_path
-        if not selected.exists():
-            raise RuntimeError(f"phase1 output missing for stem={stem_token}")
-        background_tasks.add_task(_cleanup_paths, temp_dir)
-        return FileResponse(
-            str(selected),
-            media_type="audio/wav",
-            filename=f"{stem_token}_stem.wav",
-        )
-    except HTTPException:
-        _cleanup_paths(temp_dir)
-        raise
-    except Exception as exc:  # noqa: BLE001
-        _cleanup_paths(temp_dir)
-        raise HTTPException(status_code=500, detail=f"Failed to separate stems: {exc}") from exc
-
-
-@app.post("/video/mux-dub")
-async def video_mux_dub(
-    video: UploadFile = File(...),
-    dub_audio: UploadFile = File(...),
-    background_audio: Optional[UploadFile] = File(None),
-    speech_gain: float = Form(1.0),
-    background_gain: float = Form(0.3),
-    normalize: bool = Form(True),
-    mix_with_video_audio: Optional[bool] = Form(None),
-) -> FileResponse:
-    temp_dir = tempfile.mkdtemp(prefix="vf_mux_")
-    try:
-        _ = normalize
-        _ = mix_with_video_audio  # Accepted for compatibility with legacy frontend payloads.
-        video_path = Path(temp_dir) / _safe_upload_name(video.filename, "video")
-        dub_path = Path(temp_dir) / _safe_upload_name(dub_audio.filename, "dub.wav")
-        if await _write_upload_file_chunked(video, video_path) <= 0:
-            raise HTTPException(status_code=400, detail="Video file is empty.")
-        if await _write_upload_file_chunked(dub_audio, dub_path) <= 0:
-            raise HTTPException(status_code=400, detail="Dub audio file is empty.")
-
-        mixed_path = Path(temp_dir) / "mixed.wav"
-        ffmpeg = _get_ffmpeg_path()
-        if background_audio is not None:
-            bg_path = Path(temp_dir) / _safe_upload_name(background_audio.filename, "bg.wav")
-            if await _write_upload_file_chunked(background_audio, bg_path) <= 0:
-                raise HTTPException(status_code=400, detail="Background audio file is empty.")
-            _run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(dub_path),
-                    "-i",
-                    str(bg_path),
-                    "-filter_complex",
-                    f"[0:a]volume={speech_gain}[a0];[1:a]volume={background_gain}[a1];[a0][a1]amix=inputs=2:duration=longest[aout]",
-                    "-map",
-                    "[aout]",
-                    str(mixed_path),
-                ]
-            )
-        else:
-            _run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(dub_path),
-                    "-filter:a",
-                    f"volume={speech_gain}",
-                    str(mixed_path),
-                ]
-            )
-
-        output_path = Path(temp_dir) / "dubbed.mp4"
-        _run(
-            [
-                ffmpeg,
-                "-y",
-                "-i",
-                str(video_path),
-                "-i",
-                str(mixed_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-shortest",
-                str(output_path),
-            ]
-        )
-        return FileResponse(
-            str(output_path),
-            media_type="video/mp4",
-            filename="dubbed.mp4",
-        )
-    finally:
-        _cleanup_paths(temp_dir)
-
-
-@app.post("/_legacy/dubbing/jobs")
-async def create_dubbing_job(
-    source_file: UploadFile = File(...),
-    target_language: str = Form("auto"),
-    engine: str = Form("GEM"),
-    voice_map: str = Form("{}"),
-    transcript: str = Form(""),
-    emotion_matching: bool = Form(True),
-    prosody_transfer: bool = Form(True),
-    lip_sync: bool = Form(True),
-    output: str = Form("audio+video"),
-) -> JSONResponse:
-    raise HTTPException(status_code=410, detail="Legacy dubbing job route removed. Use POST /dubbing/jobs/v2.")
-
-
-@app.post("/dubbing/jobs/v2")
-async def create_dubbing_job_v2(
-    request: Request,
-    source_file: UploadFile = File(...),
-    target_language: str = Form("auto"),
-    mode: str = Form("strict_full"),
-    output: str = Form("audio+video"),
-    advanced: str = Form("{}"),
-) -> JSONResponse:
-    uid = _require_request_uid(request)
-    if mode != "strict_full":
-        raise HTTPException(status_code=400, detail="Unsupported mode. Use strict_full.")
-
-    job_id = uuid.uuid4().hex
-    job_dir = DUBBING_OUTPUT_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    source_path = job_dir / _safe_upload_name(source_file.filename, "source")
-    if await _write_upload_file_chunked(source_file, source_path) <= 0:
-        raise HTTPException(status_code=400, detail="Uploaded source file is empty.")
-
-    try:
-        advanced_payload = json.loads(advanced or "{}")
-    except Exception:
-        advanced_payload = {}
-    if not isinstance(advanced_payload, dict):
-        advanced_payload = {}
-    if "engine_policy" not in advanced_payload:
-        advanced_payload["engine_policy"] = "auto_reliable"
-    advanced_payload["engine_policy"] = _normalize_conversion_policy(
-        str(advanced_payload.get("engine_policy") or "auto_reliable"),
-        default="AUTO_RELIABLE",
-    ).lower()
-    selected_policy = _normalize_conversion_policy(str(advanced_payload.get("engine_policy") or "AUTO_RELIABLE"))
-    if "xtts_mode" in advanced_payload:
-        raise HTTPException(
-            status_code=400,
-            detail="advanced.xtts_mode is no longer supported. Use advanced.tts_route (auto|gem_only|kokoro_only).",
-        )
-    if "tts_runtime" in advanced_payload:
-        raise HTTPException(
-            status_code=400,
-            detail="advanced.tts_runtime is no longer supported. Use advanced.tts_route (auto|gem_only|kokoro_only).",
-        )
-    if "llvc_model" in advanced_payload:
-        raise HTTPException(
-            status_code=400,
-            detail="advanced.llvc_model is no longer supported. Use advanced.voice_model.",
-        )
-    resolved_voice_model = str(advanced_payload.get("voice_model") or "").strip()
-    if not resolved_voice_model:
-        resolved_voice_model = _resolve_llvc_model_name_for_runtime("")
-    advanced_payload["voice_model"] = resolved_voice_model
-    if "tts_route" not in advanced_payload:
-        advanced_payload["tts_route"] = "auto"
-    requested_tts_route = str(advanced_payload.get("tts_route") or "auto").strip().lower()
-    if requested_tts_route not in {"auto", "gem_only", "kokoro_only"}:
-        requested_tts_route = "auto"
-    tts_route = requested_tts_route
-    advanced_payload["tts_route"] = requested_tts_route
-    advanced_payload["applied_tts_route"] = tts_route
-    advanced_payload["multispeaker_policy"] = _normalize_multispeaker_policy(
-        str(advanced_payload.get("multispeaker_policy") or "hybrid_auto"),
-        default="hybrid_auto",
-    )
-    advanced_payload["voice_binding_policy"] = _normalize_voice_binding_policy(
-        str(advanced_payload.get("voice_binding_policy") or "stable_fallback"),
-        default="stable_fallback",
-    )
-    advanced_payload["qos_policy"] = _normalize_qos_policy(
-        str(advanced_payload.get("qos_policy") or "adaptive_hq_first"),
-        default="adaptive_hq_first",
-    )
-    advanced_payload["hardware_policy"] = _normalize_hardware_policy(
-        str(advanced_payload.get("hardware_policy") or "gpu_preferred"),
-        default="gpu_preferred",
-    )
-    advanced_payload["timeout_policy"] = _normalize_timeout_policy(
-        str(advanced_payload.get("timeout_policy") or "adaptive"),
-        default="adaptive",
-    )
-    advanced_payload["live_play_mode"] = _normalize_live_play_mode(
-        str(advanced_payload.get("live_play_mode") or "progressive_audio"),
-        default="progressive_audio",
-    )
-    advanced_payload["live_chunk_target_ms"] = _safe_bounded_int(
-        advanced_payload.get("live_chunk_target_ms"),
-        default=3000,
-        min_value=600,
-        max_value=12000,
-    )
-    advanced_payload["live_include_chunk_audio"] = bool(advanced_payload.get("live_include_chunk_audio"))
-    advanced_payload["max_speaker_count"] = _safe_bounded_int(
-        advanced_payload.get("max_speaker_count"),
-        default=8,
-        min_value=1,
-        max_value=16,
-    )
-    advanced_payload["source_language_mode"] = _normalize_source_language_mode(
-        str(advanced_payload.get("source_language_mode") or "auto_per_segment"),
-        default="auto_per_segment",
-    )
-    advanced_payload["language_coverage_profile"] = _normalize_language_coverage_profile(
-        str(advanced_payload.get("language_coverage_profile") or "core12"),
-        default="core12",
-    )
-    if "segment_failure_policy" not in advanced_payload:
-        advanced_payload["segment_failure_policy"] = "hard_fail"
-    if str(advanced_payload.get("segment_failure_policy")).strip().lower() not in {"hard_fail"}:
-        raise HTTPException(status_code=400, detail="advanced.segment_failure_policy only supports hard_fail")
-    if "clone_scope" not in advanced_payload:
-        advanced_payload["clone_scope"] = "job_only"
-    if str(advanced_payload.get("clone_scope")).strip().lower() not in {"job_only"}:
-        raise HTTPException(status_code=400, detail="advanced.clone_scope only supports job_only")
-    if "voice_map" in advanced_payload and not isinstance(advanced_payload["voice_map"], dict):
-        advanced_payload["voice_map"] = {}
-    if not str(advanced_payload.get("voice_model") or "").strip():
-        raise HTTPException(status_code=400, detail="advanced.voice_model is required.")
-    profile = _normalize_dubbing_processing_profile(str(advanced_payload.get("processing_profile") or "cpu_quality"))
-    advanced_payload["processing_profile"] = profile
-    try:
-        normalized_clip_window = _normalize_dubbing_clip_window(advanced_payload.get("clip_window"))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if normalized_clip_window is None:
-        advanced_payload.pop("clip_window", None)
-    else:
-        advanced_payload["clip_window"] = normalized_clip_window
-
-    normalized_target_language = _normalize_target_language(target_language)
-    if (
-        str(advanced_payload.get("language_coverage_profile") or "core12").strip().lower() == "core12"
-        and normalized_target_language != "auto"
-        and normalized_target_language not in SUPPORTED_TRANSCRIBE_LANGUAGE_CODES
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Unsupported target language for core12 profile. "
-                "Use one of: zh, ja, ru, en, hi, bn, es, fr, de, pt, ar, ko, or auto."
-            ),
-        )
-    job_payload = {
-        "jobId": job_id,
-        "jobDir": str(job_dir),
-        "sourcePath": str(source_path),
-        "target_language": normalized_target_language,
-        "mode": mode,
-        "output": output,
-        "advanced": advanced_payload,
-    }
-
-    with DUBBING_JOB_LOCK:
-        default_engine_executed = _default_engine_for_tts_route(tts_route)
-        initial_live_mode = str(advanced_payload.get("live_play_mode") or "off")
-        initial_live_enabled = bool(VF_DUB_LIVE_PLAY_ENABLED and initial_live_mode == "progressive_audio")
-        policy_enforcement = {
-            "requestedTtsRoute": requested_tts_route,
-            "appliedTtsRoute": tts_route,
-            "pinnedDirectorModel": VF_DUB_DIRECTOR_MODEL,
-            "pinnedTtsModel": VF_DUB_TTS_MODEL,
-            "strictNoFallback": True,
-        }
-        DUBBING_JOBS[job_id] = {
-            "id": job_id,
-            "uid": uid,
-            "status": "queued",
-            "stage": "queued",
-            "progress": 0,
-            "createdAt": int(time.time() * 1000),
-            "updatedAt": int(time.time() * 1000),
-            "cancelRequested": False,
-            "logs": [],
-            "resultPath": None,
-            "pipelineVersion": VF_DUB_PIPELINE_VERSION,
-            "preflight": None,
-            "stageTimeline": [],
-            "reportPath": None,
-            "outputFiles": {},
-            "errorCode": None,
-            "speakerProfiles": [],
-            "speakerSynthesisStats": {},
-            "qualityGate": {"passed": False, "reasons": []},
-            "engineSelected": selected_policy,
-            "engineExecuted": default_engine_executed,
-            "engineSelectedDisplay": _conversion_policy_display_name(selected_policy),
-            "engineExecutedDisplay": _executed_engine_display_name(default_engine_executed),
-            "fallbackUsed": False,
-            "fallbackReason": None,
-            "supportsOneShotCloneAtDecision": False,
-            "directorJson": None,
-            "isochronyStats": None,
-            "voiceTransferMetrics": None,
-            "videoSyncMetrics": None,
-            "tokenUsage": {
-                "billingMode": "gemini_tokens",
-                "reserved": 0,
-                "exact": 0,
-                "debitedVf": 0,
-                "byStage": {},
-                "bySegment": [],
-            },
-            "assets": None,
-            "thinkingPolicy": None,
-            "jsonDiagnostics": [],
-            "advanced": dict(advanced_payload),
-            "processingProfile": profile,
-            "clipWindow": normalized_clip_window,
-            "speakerStats": {
-                "detectedSpeakers": 0,
-                "mappedSpeakers": 0,
-                "fallbackBindings": [],
-                "driftAlerts": [],
-            },
-            "qosState": {
-                "selectedProfile": profile,
-                "downgraded": False,
-                "reason": "",
-                "gpuUsed": False,
-            },
-            "languageStats": {
-                "mixedSourceDetected": False,
-                "dominantSourceLanguage": "unknown",
-                "segmentLanguageCounts": {},
-                "targetLanguageApplied": normalized_target_language,
-                "unsupportedSegments": [],
-            },
-            "policyEnforcement": policy_enforcement,
-            "live": {
-                "enabled": initial_live_enabled,
-                "mode": initial_live_mode if initial_live_enabled else "off",
-                "playableChunks": 0,
-                "playableDurationMs": 0,
-            },
-            "chunkCursorNext": 0,
-            "liveChunks": [],
-        }
-
-    thread = threading.Thread(target=_run_dubbing_job_v2, args=(job_id, job_payload), daemon=True)
-    thread.start()
-    return JSONResponse({"ok": True, "job_id": job_id})
-
-
-@app.get("/dubbing/jobs/{job_id}")
-def get_dubbing_job(
-    job_id: str,
-    includeChunks: bool = False,
-    chunkCursor: int = 0,
-    chunkLimit: int = Query(default=VF_DUB_LIVE_CHUNK_LIMIT_DEFAULT, ge=1, le=VF_DUB_LIVE_CHUNK_LIMIT_MAX),
-    includeChunkAudio: bool = False,
-) -> JSONResponse:
-    _cleanup_expired_dubbing_live_artifacts()
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        payload = dict(job)
-
-    live_payload = payload.get("live") if isinstance(payload.get("live"), dict) else {}
-    source_chunks = [
-        item
-        for item in list(payload.get("liveChunks") or [])
-        if isinstance(item, dict)
-    ]
-    if not source_chunks:
-        source_chunks = _load_dubbing_live_chunks_from_artifacts(job_id)
-    if source_chunks:
-        source_chunks.sort(key=lambda item: int(item.get("index") or 0))
-        playable_chunks = len(source_chunks)
-        playable_duration_ms = sum(int(item.get("durationMs") or 0) for item in source_chunks)
-        payload["live"] = {
-            "enabled": bool(live_payload.get("enabled") if isinstance(live_payload, dict) else False),
-            "mode": str(live_payload.get("mode") if isinstance(live_payload, dict) else "off"),
-            "playableChunks": max(int(live_payload.get("playableChunks") or 0) if isinstance(live_payload, dict) else 0, playable_chunks),
-            "playableDurationMs": max(
-                int(live_payload.get("playableDurationMs") or 0) if isinstance(live_payload, dict) else 0,
-                int(playable_duration_ms),
-            ),
-            "chunkCursorNext": max(
-                int(live_payload.get("chunkCursorNext") or 0) if isinstance(live_payload, dict) else 0,
-                int(source_chunks[-1].get("index") or 0) + 1,
-            ),
-        }
-        payload["chunkCursorNext"] = int(payload["live"]["chunkCursorNext"])
-    elif isinstance(live_payload, dict):
-        payload["live"] = {
-            "enabled": bool(live_payload.get("enabled")),
-            "mode": str(live_payload.get("mode") or "off"),
-            "playableChunks": int(live_payload.get("playableChunks") or 0),
-            "playableDurationMs": int(live_payload.get("playableDurationMs") or 0),
-            "chunkCursorNext": int(live_payload.get("chunkCursorNext") or payload.get("chunkCursorNext") or 0),
-        }
-        payload["chunkCursorNext"] = int(payload["live"]["chunkCursorNext"])
-
-    if includeChunks:
-        safe_cursor = max(0, int(chunkCursor or 0))
-        safe_limit = _safe_bounded_int(
-            chunkLimit,
-            default=VF_DUB_LIVE_CHUNK_LIMIT_DEFAULT,
-            min_value=1,
-            max_value=VF_DUB_LIVE_CHUNK_LIMIT_MAX,
-        )
-        visible = [
-            item
-            for item in source_chunks
-            if item.get("index") is not None and int(item.get("index")) >= safe_cursor
-        ][:safe_limit]
-        chunk_payloads: list[dict[str, Any]] = []
-        for item in visible:
-            safe_index = int(item.get("index") or 0)
-            chunk_item = {
-                "index": safe_index,
-                "contentType": str(item.get("contentType") or "audio/wav"),
-                "durationMs": int(item.get("durationMs") or 0),
-                "speakerId": str(item.get("speakerId") or "SPEAKER_00"),
-                "engine": str(item.get("engine") or ""),
-                "voiceId": str(item.get("voiceId") or ""),
-                "textChars": int(item.get("textChars") or 0),
-                "timelineStartMs": int(item.get("timelineStartMs") or 0),
-                "timelineEndMs": int(item.get("timelineEndMs") or 0),
-                "previewKind": str(item.get("previewKind") or "speech_only"),
-                "downloadUrl": f"/dubbing/jobs/{job_id}/chunks/{safe_index}",
-            }
-            if includeChunkAudio:
-                chunk_item["audioBase64"] = _load_live_chunk_audio_base64(item)
-            chunk_payloads.append(chunk_item)
-        payload["chunks"] = chunk_payloads
-        if chunk_payloads:
-            payload["chunkCursorNext"] = max(int(payload.get("chunkCursorNext") or 0), int(chunk_payloads[-1]["index"]) + 1)
-
-    return JSONResponse({"ok": True, "job": payload})
-
-
-@app.get("/dubbing/jobs/{job_id}/chunks/{chunk_index}")
-def download_dubbing_chunk(job_id: str, chunk_index: int) -> FileResponse:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-    chunk_meta = _resolve_dubbing_job_chunk(job, chunk_index)
-    if not isinstance(chunk_meta, dict):
-        raise HTTPException(status_code=404, detail="Chunk not found")
-    chunk_path = Path(str(chunk_meta.get("path") or "")).resolve()
-    if not chunk_path.exists() or not chunk_path.is_file():
-        raise HTTPException(status_code=404, detail="Chunk file not found")
-    media_type = str(chunk_meta.get("contentType") or "audio/wav")
-    return FileResponse(
-        str(chunk_path),
-        media_type=media_type,
-        filename=f"{job_id}_chunk_{max(0, int(chunk_index)):04d}.wav",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.post("/dubbing/jobs/{job_id}/cancel")
-def cancel_dubbing_job(job_id: str) -> JSONResponse:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        job["cancelRequested"] = True
-        job["status"] = "cancelling"
-        job["stage"] = "cancelling"
-    return JSONResponse({"ok": True, "job_id": job_id})
-
-
-@app.get("/dubbing/jobs/{job_id}/result")
-def download_dubbing_result(job_id: str) -> FileResponse:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        result_path = job.get("resultPath")
-        if not result_path:
-            raise HTTPException(status_code=404, detail="Result not ready")
-    path = Path(result_path)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Result file missing")
-    media_type = "audio/wav"
-    if path.suffix.lower() == ".mp4":
-        media_type = "video/mp4"
-    return FileResponse(str(path), media_type=media_type, filename=path.name)
-
-
-@app.get("/dubbing/jobs/{job_id}/report")
-def download_dubbing_report(job_id: str) -> FileResponse:
-    with DUBBING_JOB_LOCK:
-        job = DUBBING_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        report_path = str(job.get("reportPath") or "")
-    path = Path(report_path)
-    if not report_path or not path.exists():
-        raise HTTPException(status_code=404, detail="Report not ready")
-    return FileResponse(str(path), media_type="application/json", filename=f"{job_id}_report.json")
-
-
-@app.get("/voice-transfer/models")
-def list_llvc_models() -> JSONResponse:
-    try:
-        models = llvc_runtime.list_models()
-        current_model = llvc_runtime.current_model()
-        if not current_model and models:
-            current_model = str(models[0])
-        return JSONResponse(
-            {
-                "models": models,
-                "currentModel": current_model,
-            }
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Voice transfer unavailable: {exc}") from exc
-
-
-@app.post("/voice-transfer/load-model")
-def load_llvc_model(payload: LoadVoiceTransferModelRequest, request: Request) -> JSONResponse:
-    actor_uid, actor = _require_permission(request, PERM_OPS_MUTATE)
-    _require_admin_mutation_unlock(request, expected_uid=actor_uid)
-    try:
-        llvc_runtime.load_model(payload.modelName, payload.version)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to load model: {exc}") from exc
-    _audit_append_event(
-        action="voice_transfer_load_model",
-        resource_type="runtime",
-        resource_id=str(payload.modelName or ""),
-        after={"version": str(payload.version or "v2")},
-        request=request,
-        actor_uid=actor_uid,
-        actor_role=str(actor.get("role") or ""),
-    )
-    return JSONResponse({"ok": True, "currentModel": llvc_runtime.current_model()})
-
-
-@app.post("/voice-transfer/convert")
-async def convert_llvc(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    model_name: str = Form(...),
-    preset: str = Form("auto_cpu"),
-    backend_mode: str = Form(""),
-    pitch_shift: int = Form(0),
-    index_rate: float = Form(0.5),
-    filter_radius: int = Form(3),
-    rms_mix_rate: float = Form(1.0),
-    protect: float = Form(0.33),
-    f0_method: str = Form("rmvpe"),
-    separate_stem: str = Form("true"),
-) -> FileResponse:
-    safe_preset = _normalize_llvc_preset(preset)
-    _ = backend_mode
-    selected_engine = "VOICE_TRANSFER"
-    executed_engine = "VOICE_TRANSFER"
-    fallback_used = False
-    source_separated = False
-    separation_model_used = ""
-    runtime_headers: dict[str, str] = {}
-
-    temp_dir = tempfile.mkdtemp(prefix="vf_voice_transfer_")
-    source_path = Path(temp_dir) / _safe_upload_name(file.filename, "source_audio")
-    output_path = Path(temp_dir) / "output.wav"
-    runtime_input_path = source_path
-
-    try:
-        if await _write_upload_file_chunked(file, source_path) <= 0:
-            raise HTTPException(status_code=400, detail="Uploaded source audio is empty.")
-
-        separate_enabled = _as_bool(separate_stem)
-        if separate_enabled:
-            if not source_separation_runtime.ensure_available():
-                raise RuntimeError(source_separation_runtime.import_error or "Demucs runtime unavailable.")
-            speech_path, _background_path, _cache_key = _ensure_source_separation(source_path, SEPARATION_MODEL)
-            runtime_input_path = speech_path
-            source_separated = True
-            separation_model_used = str(SEPARATION_MODEL)
-
-        llvc_ok, llvc_detail = llvc_adapter.health()
-        if not llvc_ok:
-            raise RuntimeError(f"Voice transfer unavailable: {llvc_detail}")
-        runtime_headers = llvc_adapter.convert(
-            str(runtime_input_path),
-            str(output_path),
-            model_name=model_name,
-            preset=safe_preset,
-            f0_method=f0_method,
-            pitch_shift=pitch_shift,
-            index_rate=index_rate,
-            filter_radius=filter_radius,
-            rms_mix_rate=rms_mix_rate,
-            protect=protect,
-        )
-
-    except Exception as exc:
-        _cleanup_paths(temp_dir)
-        raise HTTPException(status_code=500, detail=f"Voice transfer failed: {exc}") from exc
-
-    background_tasks.add_task(_cleanup_paths, temp_dir)
-    safe_model = _safe_upload_name(model_name, "model")
-    response_headers = {
-        "x-vf-engine-selected": selected_engine,
-        "x-vf-engine-executed": executed_engine,
-        "x-vf-voice-transfer-preset": str(
-            runtime_headers.get("x-vf-voice-transfer-preset")
-            or safe_preset
-        ),
-        "x-vf-voice-transfer-preset-requested": str(
-            runtime_headers.get("x-vf-voice-transfer-preset-requested")
-            or safe_preset
-        ),
-        "x-vf-voice-transfer-fallback": "1" if fallback_used else "0",
-        "x-vf-voice-transfer-fallback-reason": "",
-        "x-vf-supports-one-shot-clone-at-decision": "0",
-        "x-vf-source-separated": "1" if source_separated else "0",
-        "x-vf-separation-model": separation_model_used,
-        "x-vf-voice-transfer-model-resolved": str(
-            runtime_headers.get("x-vf-voice-transfer-model-resolved")
-            or runtime_headers.get("x-vf-voice-transfer-model")
-            or model_name
-        ),
-        "x-vf-voice-transfer-backend-mode": str(
-            runtime_headers.get("x-vf-voice-transfer-backend-mode")
-            or "w_okada_rvc_onnx"
-        ),
-    }
-    runtime_input_duration_ms = str(runtime_headers.get("x-vf-voice-transfer-input-duration-ms") or "").strip()
-    if runtime_input_duration_ms:
-        response_headers["x-vf-voice-transfer-input-duration-ms"] = runtime_input_duration_ms
-    return FileResponse(
-        str(output_path),
-        media_type="audio/wav",
-        filename=f"voice_transfer_{safe_model}.wav",
-        headers=response_headers,
-    )
-
 
 def _phase2_startup() -> None:
     _reader_session_load_from_disk()

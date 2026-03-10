@@ -14,7 +14,7 @@ export interface VoiceOption {
   geminiVoiceName: string;
   country?: string;
   ageGroup?: string;
-  engine?: 'GEM' | 'NEURAL2' | 'KOKORO' | 'GOOD';
+  engine?: 'GEM' | 'NEURAL2' | 'KOKORO';
   source?: string;
   isDownloaded?: boolean;
   isCloned?: boolean;
@@ -87,7 +87,7 @@ export interface GenerationSettings {
   emotionStrength?: number | undefined;
 
   // TTS engine
-  engine: 'GEM' | 'NEURAL2' | 'KOKORO' | 'GOOD';
+  engine: 'GEM' | 'NEURAL2' | 'KOKORO';
 
   // Assistant provider
   helperProvider: 'GEMINI' | 'PERPLEXITY' | 'LOCAL';
@@ -219,7 +219,7 @@ export interface ChapterAdaptationState {
 }
 
 export interface NovelImportExtractDiagnostics {
-  mode: 'txt' | 'pdf_text' | 'image_ai' | 'pdf_ai_fallback';
+  mode: 'txt' | 'pdf_text' | 'image_ai' | 'pdf_ai_fallback' | 'generic_text' | 'generic_ai';
   warnings: string[];
   usedAiFallback: boolean;
 }
@@ -414,7 +414,7 @@ export interface HistoryItem {
   voiceName: string;
   timestamp: number;
   duration?: string | undefined;
-  engine?: 'GEM' | 'NEURAL2' | 'KOKORO' | 'GOOD' | undefined;
+  engine?: 'GEM' | 'NEURAL2' | 'KOKORO' | undefined;
   chars?: number | undefined;
   requestId?: string | undefined;
   traceId?: string | undefined;
@@ -778,6 +778,15 @@ export interface ReaderAudioWindow {
   displayText?: string;
   translationStatus?: 'pending' | 'ready' | 'error';
   estimatedReadMs?: number;
+  textOverrideStatus?: 'none' | 'edited' | string;
+  overrideText?: string;
+  overrideUpdatedAt?: string;
+  pacing?: {
+    baseReadMs?: number;
+    emotionAwareReadMs?: number;
+    emotionMultiplier?: number;
+    emotion?: string;
+  };
   status?: string;
   purged?: boolean;
   exported?: boolean;
@@ -802,6 +811,15 @@ export interface ReaderPanelManifest {
   displayText?: string;
   translationStatus?: 'pending' | 'ready' | 'error';
   estimatedReadMs?: number;
+  textOverrideStatus?: 'none' | 'edited' | string;
+  overrideText?: string;
+  overrideUpdatedAt?: string;
+  pacing?: {
+    baseReadMs?: number;
+    emotionAwareReadMs?: number;
+    emotionMultiplier?: number;
+    emotion?: string;
+  };
   speaker?: string;
   emotion?: string;
   sfx?: string[];
@@ -819,6 +837,16 @@ export interface ReaderPanelManifest {
   };
 }
 
+export type ReaderAudioEngine = 'tts_hd' | 'native_audio_dialog';
+export type ReaderAudioEngineStatus = 'active' | 'fallback_to_tts' | 'unavailable' | string;
+
+export interface ReaderRestoreState {
+  activeItemIndex: number;
+  activeUnitId?: string;
+  viewportAnchor?: string;
+  updatedAt?: string;
+}
+
 export interface ReaderSession {
   id: string;
   title: string;
@@ -831,6 +859,10 @@ export interface ReaderSession {
   targetLanguage: string;
   pageViewMode: 'original' | 'translated';
   ttsLanguageMode: 'auto' | 'source' | 'target';
+  audioEngine?: ReaderAudioEngine | string;
+  audioEngineStatus?: ReaderAudioEngineStatus;
+  voiceMode?: 'single' | 'multi' | string;
+  narratorVoiceId?: string;
   translationState: 'idle' | 'warming' | 'ready' | 'error';
   translationLeadRatio?: number;
   voiceFallbacks?: Record<string, { requestedVoiceId: string; resolvedVoiceId: string; reason: string }>;
@@ -856,6 +888,8 @@ export interface ReaderSession {
   prep?: ReaderPreparation;
   resumeToken?: string;
   activeItemIndex?: number;
+  restoreState?: ReaderRestoreState;
+  unitOverrides?: Record<string, string>;
   stats?: ReaderItemStats;
   cachedChars: number;
   cacheLimitChars: number;
@@ -883,6 +917,10 @@ export interface ReaderSessionProgress {
   currentPanelIndex?: number;
   targetLanguage?: string;
   pageViewMode?: 'original' | 'translated';
+  audioEngine?: ReaderAudioEngine | string;
+  activeItemIndex?: number;
+  activeUnitId?: string;
+  viewportAnchor?: string;
 }
 
 export interface ReaderLegalAck {

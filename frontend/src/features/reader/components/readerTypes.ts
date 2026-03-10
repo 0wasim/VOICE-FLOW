@@ -3,6 +3,7 @@ export type ReaderViewMode = 'grid' | 'list';
 export type ReaderProgressFilter = 'all' | 'in_progress' | 'ready' | 'new';
 export type ReaderContentFilter = 'all' | 'book' | 'comic';
 export type ReaderAutoAdvanceProfile = 'off' | 'audio_sync' | 'slow' | 'medium' | 'fast';
+export type ReaderAudioEngine = 'tts_hd' | 'native_audio_dialog';
 export type UploadContentType = 'auto' | 'book' | 'comic';
 export type ReaderPanelSection = 'library' | 'tools' | 'audit';
 

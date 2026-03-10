@@ -1,5 +1,5 @@
 import React from 'react';
-import { ChevronLeft, ChevronRight, Loader2, Music2, Pause, Play, Volume2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Loader2, Mic2, Music2, Pause, Play, Volume2 } from 'lucide-react';
 import { MUSIC_TRACKS } from '../../../../constants';
 import type { ReaderCatalogItem, ReaderSession } from '../../../../types';
 import type { PlaylistItem } from './readerTypes';
@@ -15,6 +15,8 @@ interface ReaderPlayerDockProps {
   playlistLength: number;
   warningCountdown: string;
   billingLabel: string;
+  audioEngine: 'tts_hd' | 'native_audio_dialog';
+  audioEngineStatus: string;
   isMusicPlaying: boolean;
   musicTrackId: string;
   onTransportToggle: () => void;
@@ -22,6 +24,7 @@ interface ReaderPlayerDockProps {
   onNext: () => void;
   onToggleMusic: () => void;
   onMusicTrackChange: (value: string) => void;
+  onToggleNativeAudio: () => void;
   onExport: () => void;
   onRefresh: () => void;
   onClose: () => void;
@@ -41,6 +44,8 @@ export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
   playlistLength,
   warningCountdown,
   billingLabel,
+  audioEngine,
+  audioEngineStatus,
   isMusicPlaying,
   musicTrackId,
   onTransportToggle,
@@ -48,6 +53,7 @@ export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
   onNext,
   onToggleMusic,
   onMusicTrackChange,
+  onToggleNativeAudio,
   onExport,
   onRefresh,
   onClose,
@@ -91,6 +97,12 @@ export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
               ? `Unsaved cache expires in ${warningCountdown}. Savepoint or export to preserve the session.`
               : `${billingLabel}. ${currentTrack?.name ? `Ambience: ${currentTrack.name}.` : 'Select ambience from the player.'}`}
           </div>
+          <div className="vf-reader__dock-engine">
+            <span className="vf-reader__pill vf-reader__pill--muted">
+              {audioEngine === 'native_audio_dialog' ? 'Native Audio ON' : 'Native Audio OFF'}
+            </span>
+            <span className="vf-reader__pill vf-reader__pill--muted">Status: {audioEngineStatus}</span>
+          </div>
         </div>
       </div>
 
@@ -117,6 +129,10 @@ export const ReaderPlayerDock: React.FC<ReaderPlayerDockProps> = ({
             ))}
           </select>
         </label>
+        <button type="button" className="vf-reader__dock-btn" onClick={onToggleNativeAudio} disabled={!session}>
+          <Mic2 size={15} />
+          Native Audio: {audioEngine === 'native_audio_dialog' ? 'On' : 'Off'}
+        </button>
         <button type="button" className="vf-reader__dock-btn" onClick={onExport}>
           Export
         </button>

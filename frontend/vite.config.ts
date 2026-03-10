@@ -131,6 +131,7 @@ export default defineConfig(({ mode }) => {
     envDir: path.resolve(__dirname, '..'),
     server: {
       port: 3000,
+      strictPort: true,
       host: exposeDevServer ? '0.0.0.0' : '127.0.0.1',
       watch: {
         ignored: ['**/playwright-report/**', '**/test-results/**', '**/tmp_dir/**'],

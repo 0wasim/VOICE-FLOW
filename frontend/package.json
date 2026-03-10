@@ -8,6 +8,8 @@
     "dev:ui": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "verify:single-frontend": "node scripts/verify-single-frontend.mjs",
+    "clean:frontend-artifacts": "node scripts/clean-frontend-artifacts.mjs",
     "typecheck": "tsc --noEmit --project tsconfig.json",
     "lint": "eslint . --ext .ts,.tsx",
     "test:ci": "vitest run",
@@ -25,6 +27,9 @@
     "services:down": "npm --prefix ../backend run services:down"
   },
   "dependencies": {
+    "@ffmpeg/core": "^0.12.10",
+    "@ffmpeg/ffmpeg": "^0.12.15",
+    "@ffmpeg/util": "^0.12.2",
     "@google/genai": "^1.30.0",
     "firebase": "^11.3.1",
     "kokoro-js": "^1.2.1",

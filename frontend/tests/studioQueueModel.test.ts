@@ -65,6 +65,14 @@ describe('studio queue model', () => {
           status: 'completed',
           sourceText: 'Hello there.',
           charCount: 12,
+          settingsSnapshot: {
+            voiceId: 'legacy_voice',
+            speed: 1,
+            pitch: 'Medium',
+            language: 'Auto',
+            engine: 'GOOD',
+            helperProvider: 'GEMINI',
+          },
           createdAt: Date.now(),
         },
       ],
@@ -76,6 +84,7 @@ describe('studio queue model', () => {
 
     expect(normalized).not.toBeNull();
     expect(normalized?.items[0]?.audioCacheKey).toBe('');
+    expect(normalized?.items[0]?.settingsSnapshot.engine).toBe('GEM');
     expect(normalized?.masterOrder).toBe('1');
     expect(normalized?.masterStatus).toBe('idle');
   });
