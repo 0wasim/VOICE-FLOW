@@ -43,6 +43,17 @@ Single frontend policy (permanent):
 - Verify policy: `npm run frontend:verify:single`.
 - Cleanup forbidden artifacts: `npm run frontend:clean:artifacts`.
 
+## Cloudflare Pages Frontend Deploy
+
+- Root directory: `frontend`
+- Build command: `node scripts/verify-cloudflare-pages.mjs && npm run build`
+- Build output directory: `dist`
+- Required Pages env: `VITE_API_BASE_URL=https://<your-backend-origin>`
+- The preflight uses Cloudflare's `CF_PAGES=1` build env and blocks deployments that still point at localhost or omit the backend origin.
+- `frontend/public/_headers` ships the static security headers for Pages. Avoid custom cache overrides there because Pages already handles static asset caching.
+- This repo does not include a top-level `404.html`, so Cloudflare Pages will serve the SPA shell fallback automatically.
+- Optional dashboard optimization for this monorepo: limit build watch paths to `frontend/*`, `.env.production`, and `.env.example`.
+
 Run all backend commands from one root command:
 - `npm run backend -- <backend-script>`
 - Example: `npm run backend -- services:check`
